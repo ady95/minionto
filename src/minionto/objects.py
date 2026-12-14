@@ -21,7 +21,7 @@ from typing import Any
 
 
 from . import sqlbuild as sql
-from .backends import Backend, connect
+from .backends import Backend, connect, wrap
 from .loader import load
 from .metamodel import Condition, LinkQuantifier, Ontology
 from .query import Bindings, Compiler, QueryError, Scope, coerce
@@ -36,7 +36,10 @@ class OntologyClient:
 
     def __init__(self, onto: Ontology, url: str | None = None, *,
                  today: date | str | None = None, actor: dict | None = None,
-                 base_dir: str | Path | None = None, function_sources: dict[str, str] | None = None):
+                 base_dir: str | Path | None = None, function_sources: dict[str, str] | None = None,
+                 conn: Any = None):
+        """conn: 이미 열어 둔 연결을 같이 쓴다. 다른 클라이언트의 `client.db` 를 넘기면 같은 트랜잭션 안에서
+        두 정의를 함께 돌릴 수 있다 (예: 초안 정의를 운영 DB 에 대 보고 통째로 롤백). 빌려 쓴 연결은 닫지 않는다."""
         self.onto = onto
         self.base_dir = Path(base_dir) if base_dir else None   # functions.py 를 찾는 위치
         self.function_sources = function_sources or {}         # Registry 에 저장된 구현 코드
@@ -44,7 +47,8 @@ class OntologyClient:
         self._url = url                         # 생략하면 연결할 때 .env 에서 읽는다
         self.today = date.fromisoformat(today) if isinstance(today, str) else today
         self.actor = actor or {}
-        self._db: Backend | None = None
+        self._db: Backend | None = wrap(conn) if conn is not None else None
+        self._borrowed = conn is not None       # 빌려 쓴 연결이면 close() 가 닫지 않는다
         self.query_log: list[str] = []          # 실행한 SQL (교육·디버깅용)
 
     @classmethod
@@ -55,7 +59,7 @@ class OntologyClient:
     @property
     def db(self) -> Backend:
         """DB 백엔드 — 엔진 모듈은 이것으로 실행한다 (execute · transaction · table)"""
-        if self._db is None or self._db.closed:
+        if self._db is None or (self._db.closed and not self._borrowed):
             from .db import database_url
             self._db = connect(database_url(self.onto, self._url))
         return self._db
@@ -78,7 +82,7 @@ class OntologyClient:
         return self.db.raw
 
     def close(self) -> None:
-        if self._db is not None:
+        if self._db is not None and not self._borrowed:
             self._db.close()
 
     def __enter__(self) -> OntologyClient:

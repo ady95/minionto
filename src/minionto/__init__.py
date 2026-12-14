@@ -10,4 +10,4 @@ from .validator import Report, validate
 
 __all__ = ["ObjectSet", "OntoObject", "Ontology", "OntologyClient", "OntologyLoadError", "QueryError",
            "Registry", "RegistryError", "Report", "Schema", "load", "validate"]
-__version__ = "0.3.0"
+__version__ = "0.3.1"

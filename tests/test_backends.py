@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 from conftest import LIBRARIAN, LIBRARY, PG_URL, TODAY, _create_sqlite, _reset_postgres, engine_rows, execute
 
-from minionto import OntologyClient, load
+from minionto import Ontology, OntologyClient, load
 from minionto.backends import BackendError, connect as connect_backend
 from minionto.db import check_database, count_rows
 from minionto.sqlbuild import SQLITE
@@ -163,3 +163,18 @@ def test_engine_tables_have_the_same_columns(tmp_path, request):
         assert sorted(in_pg) == sorted(in_lite) and len(in_pg) >= 9
         for table, cols in in_pg.items():
             assert sorted(cols) == sorted(in_lite[table]), table       # 순서는 다를 수 있다 (행은 이름으로 읽는다)
+
+
+# ---------------------------------------------------------------- 연결 같이 쓰기
+def test_clients_can_share_one_connection_and_roll_back_together(onto):
+    """초안 정의를 운영 연결에 붙여 돌리고 통째로 롤백한다 — 빌린 쪽이 닫혀도 주인 연결은 살아 있다"""
+    raw = load(LIBRARY).model_dump(by_alias=True, exclude_none=True)
+    raw["actions"]["lend_book"]["permission"]["roles"] = ["사서"]           # 초안: AI비서 권한을 뺀다
+    draft = OntologyClient(Ontology.model_validate(raw), conn=onto.db, base_dir=LIBRARY.parent, today=TODAY)
+    assert draft.db is onto.db and draft.dialect == onto.dialect
+    with onto.db.transaction(force_rollback=True):
+        assert draft.actions.apply("lend_book", "B002", actor=LIBRARIAN, params={"member": "M001"}).ok
+        assert onto.get("Book", "B002")["status"] == "대출중"                 # 같은 트랜잭션이라 보인다
+    assert onto.get("Book", "B002")["status"] == "대출가능"                   # 함께 롤백되었다
+    draft.close()
+    assert not onto.db.closed and onto.get("Book", "B002") is not None
