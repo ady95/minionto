@@ -21,7 +21,7 @@ MODULES = {
     "functions": [], "loader": [], "metamodel": [], "objects": [], "outbox": [], "policy": [],
     "query": [], "registry": [], "schema": [], "sqlbuild": [], "states": [], "subscriptions": [], "validator": [],
     "auth": ["jwt"], "api": ["fastapi", "jwt"], "sdk": ["httpx"], "llm": ["httpx"],
-    "mcp_server": ["mcp", "jwt"], "langgraph": ["langgraph"], "semantic": ["rdflib"], "reasoning": ["rdflib", "owlrl"],
+    "mcp_server": ["mcp", "jwt"], "langgraph": ["langgraph.graph"], "semantic": ["rdflib"], "reasoning": ["rdflib", "owlrl"],
 }
 
 

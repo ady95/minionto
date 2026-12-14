@@ -7,7 +7,7 @@ import json
 import pytest
 from conftest import AI, LIBRARIAN, LIBRARY, MEMBER, TODAY, engine_rows
 
-pytest.importorskip("langgraph")
+pytest.importorskip("langgraph.graph")
 
 from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
 from langchain_core.messages import AIMessage, ToolMessage  # noqa: E402
