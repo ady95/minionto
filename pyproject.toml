@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "minionto"
+dynamic = ["version"]
+description = "YAML 로 선언한 운영형 온톨로지(Object·Link·Function·Action)를 PostgreSQL 위에서 실행하는 교육·연구용 경량 엔진"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["ontology", "operational-ontology", "postgresql", "mcp", "agent"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Database",
+]
+# 핵심: 정의 검증, 조회(Object·Link), Function, Action, 상태 머신, 정책, 아웃박스, 감사, 구독, Registry
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6",
+    "psycopg[binary]>=3.2",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+# REST API 서버 (minionto serve) 와 JWT 인증 (minionto token)
+api = ["fastapi>=0.115", "uvicorn>=0.30", "pyjwt>=2.8"]
+# 원격 클라이언트 (minionto.sdk), URL 에서 SDK 생성, 아웃박스 발송 작업자의 HTTP 호출
+sdk = ["httpx>=0.27"]
+# OpenAI 호환 API 로 에이전트 도구 호출 루프 (minionto.llm)
+llm = ["httpx>=0.27"]
+# MCP 서버 (minionto mcp): stdio · Streamable HTTP
+mcp = ["mcp>=2.3", "uvicorn>=0.30", "pyjwt>=2.8"]
+# OWL 매핑·RDF 내보내기·OWL-RL 추론 (minionto mapping, minionto reason)
+semantic = ["rdflib>=7.1", "owlrl>=7.1"]
+all = ["minionto[api,sdk,llm,mcp,semantic]"]
+
+[project.scripts]
+minionto = "minionto.cli:main"
+
+[project.urls]
+Repository = "https://github.com/ady95/minionto"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.hatch.version]
+path = "src/minionto/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/minionto"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

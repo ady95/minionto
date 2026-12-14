@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 400" width="1100" height="400" role="img" aria-labelledby="t d">
+  <title id="t">MiniOnto</title>
+  <desc id="d">객체 노드 세 개가 링크로 이어지고, 그중 한 링크가 Action 을 뜻하는 화살표로 뻗어 나가는 로고</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#13233f"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#14b8a6"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#f59e0b"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#ffffff" opacity="0.06"/>
+    </pattern>
+  </defs>
+
+  <rect width="1100" height="400" rx="28" fill="url(#bg)"/>
+  <rect width="1100" height="400" rx="28" fill="url(#grid)"/>
+
+  <!-- 마크: 객체(원) 셋 · 링크(선) · Action(화살표) -->
+  <g transform="translate(150 200)">
+    <!-- 링크 -->
+    <g stroke="#5eead4" stroke-width="7" stroke-linecap="round" opacity="0.55">
+      <line x1="-70" y1="58" x2="0" y2="-64"/>
+      <line x1="-70" y1="58" x2="74" y2="58"/>
+    </g>
+    <!-- Action: 한 객체에서 다른 객체로 가는 변경 -->
+    <line x1="0" y1="-64" x2="39.8" y2="1.6" stroke="url(#amber)" stroke-width="9" stroke-linecap="round"/>
+    <path d="M53.3 23.8 L28.7 8.3 L50.9 -5.1 Z" fill="#f59e0b" stroke="#f59e0b" stroke-width="5" stroke-linejoin="round"/>
+    <!-- 객체 -->
+    <circle cx="0" cy="-64" r="30" fill="url(#teal)"/>
+    <circle cx="-70" cy="58" r="30" fill="url(#teal)"/>
+    <circle cx="74" cy="58" r="30" fill="#0b1220" stroke="url(#amber)" stroke-width="8"/>
+    <circle cx="0" cy="-64" r="10" fill="#0b1220" opacity="0.85"/>
+    <circle cx="-70" cy="58" r="10" fill="#0b1220" opacity="0.85"/>
+    <circle cx="74" cy="58" r="9" fill="#fbbf24"/>
+  </g>
+
+  <!-- 워드마크 -->
+  <g font-family="'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <text x="330" y="215" font-size="124" letter-spacing="-3">
+      <tspan fill="#cbd5e1" font-weight="300">Mini</tspan><tspan fill="#ffffff" font-weight="700">Onto</tspan>
+    </text>
+    <text x="336" y="278" font-size="31" fill="#94a3b8" letter-spacing="0.5">
+      Operational ontology engine, declared in YAML
+    </text>
+  </g>
+
+  <!-- 구성 요소 -->
+  <g font-family="'Cascadia Code', Consolas, 'SFMono-Regular', Menlo, monospace" font-size="22">
+    <g transform="translate(336 312)">
+      <rect width="104" height="38" rx="19" fill="#14b8a6" opacity="0.16"/>
+      <text x="52" y="26" text-anchor="middle" fill="#5eead4">Object</text>
+    </g>
+    <g transform="translate(452 312)">
+      <rect width="82" height="38" rx="19" fill="#14b8a6" opacity="0.16"/>
+      <text x="41" y="26" text-anchor="middle" fill="#5eead4">Link</text>
+    </g>
+    <g transform="translate(546 312)">
+      <rect width="126" height="38" rx="19" fill="#14b8a6" opacity="0.16"/>
+      <text x="63" y="26" text-anchor="middle" fill="#5eead4">Function</text>
+    </g>
+    <g transform="translate(684 312)">
+      <rect width="104" height="38" rx="19" fill="#f59e0b" opacity="0.18"/>
+      <text x="52" y="26" text-anchor="middle" fill="#fbbf24">Action</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=../../schema/minionto.schema.json
+#
+# 도서관 대출 온톨로지 — MiniOnto 의 가장 작은 예제
+# - 테이블: schema.sql (members, books, loans)
+# - 객체 3개 · 링크 2개 · Function 1개 · Action 2개 · 상태 머신 1개
+
+ontology:
+  name: library
+  version: 0.1.0
+  display_name: 도서관 대출 온톨로지
+  description: 회원·도서·대출을 객체로 정의하고, 대출과 반납을 Action 으로 실행한다.
+
+datasource:
+  url_env: LIBRARY_DATABASE_URL
+
+roles: [사서, AI비서]
+
+object_types:
+  Member:
+    display_name: 회원
+    source: { table: members, primary_key: member_id }
+    title_property: name
+    properties:
+      member_id: { type: string, required: true }
+      name:      { type: string, required: true }
+      max_loans: { type: integer, required: true, display_name: 최대 대출 권수 }
+
+  Book:
+    display_name: 도서
+    source: { table: books, primary_key: book_id }
+    title_property: title
+    properties:
+      book_id: { type: string, required: true }
+      title:   { type: string, required: true }
+      status:  { type: enum, values: [대출가능, 대출중], required: true }
+    # 여기 없는 상태 전이는 엔진이 막는다
+    state_machine:
+      property: status
+      initial: [대출가능]
+      transitions:
+        lend_book:   { from: 대출가능, to: 대출중 }
+        return_book: { from: 대출중,   to: 대출가능 }
+
+  Loan:
+    display_name: 대출
+    source: { table: loans, primary_key: loan_id, id_strategy: prefixed_sequence, id_prefix: L }
+    title_property: loan_id
+    properties:
+      loan_id:     { type: string, required: true }
+      member_id:   { type: string, required: true }
+      book_id:     { type: string, required: true }
+      loaned_at:   { type: date, required: true }
+      returned_at: { type: date }
+
+link_types:
+  member_loans:
+    { from: Member, to: Loan, cardinality: one_to_many,
+      from_key: member_id, to_key: member_id, forward_name: loans, reverse_name: member }
+  book_loans:
+    { from: Book, to: Loan, cardinality: one_to_many,
+      from_key: book_id, to_key: book_id, forward_name: loans, reverse_name: book }
+
+functions:
+  can_borrow:
+    description: 반납하지 않은 대출이 최대 대출 권수보다 적은가
+    inputs:
+      member: { type: object, object_type: Member }
+    returns: { type: boolean }
+    implementation: functions:can_borrow
+
+actions:
+  lend_book:
+    display_name: 도서 대출
+    target: Book
+    parameters:
+      member: { type: object, object_type: Member }
+    preconditions:
+      - message: 회원의 대출 권수가 한도에 찼습니다.
+        check: { function: can_borrow, args: { member: $params.member } }
+    permission:
+      roles: [사서, AI비서]
+      actor_types: [human, agent]
+    edits:
+      - update: target
+        set: { status: 대출중 }
+      - create: Loan
+        values: { member_id: $params.member, book_id: $target.book_id, loaned_at: $today }
+    emits: [book_lent]
+
+  return_book:
+    display_name: 도서 반납
+    target: Book
+    permission:
+      roles: [사서]
+      actor_types: [human]
+    edits:
+      - update: target
+        set: { status: 대출가능 }
+      - update_linked: loans
+        where: { field: returned_at, op: is_null }
+        set: { returned_at: $today }
+    emits: [book_returned]
