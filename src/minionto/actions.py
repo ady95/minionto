@@ -8,7 +8,7 @@
 
 실행 순서 (모두 같은 트랜잭션)
   0. 입력 검사       파라미터 타입·필수·enum, 대상 객체 존재
-  1. 대상 잠금       SELECT … FOR UPDATE — 같은 대상에 대한 동시 실행을 줄 세운다
+  1. 대상 잠금       행 잠금 — 같은 대상에 대한 동시 실행을 줄 세운다
   2. 권한            역할 · 실행 주체 유형(human/agent) · 추가 조건(본인이 맡은 대상만 등)
   3. 실행 조건       상태 전이 + 업무 규칙. 실패한 사유를 모두 돌려준다
                      expect 를 주면 대상이 읽은 뒤 바뀌지 않았는지도 확인한다
@@ -34,13 +34,11 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date, datetime, timedelta
-from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-import psycopg
-from psycopg import sql
-from psycopg.types.json import Jsonb
 
+from . import sqlbuild as sql
+from .backends.base import ENGINE_SCHEMA as _ENGINE_SCHEMA
 from .functions import FunctionError
 from .metamodel import Action, Condition, Edit
 from .policy import PolicyError
@@ -50,143 +48,7 @@ from .states import StateMachines
 if TYPE_CHECKING:
     from .objects import ObjectSet, OntologyClient, OntoObject
 
-ENGINE_SCHEMA = "minionto"
-
-# 기록 시각은 now()(트랜잭션 시작 시각)가 아니라 clock_timestamp()(실제 기록 순간)를 쓴다.
-# 바깥 트랜잭션 하나에서 여러 Action 을 실행해도(체험 모드·테스트) 기록 순서가 시각에 남는다.
-DDL = f"""
-CREATE SCHEMA IF NOT EXISTS {ENGINE_SCHEMA};
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.action_log (
-    execution_id uuid PRIMARY KEY,
-    action       text NOT NULL,
-    object_type  text NOT NULL,
-    target_pk    text NOT NULL,
-    actor        jsonb NOT NULL,
-    params       jsonb NOT NULL,
-    status       text NOT NULL,
-    messages     jsonb NOT NULL DEFAULT '[]',
-    changes      jsonb NOT NULL DEFAULT '[]',
-    approval_id  uuid,
-    created_at   timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.approval_requests (
-    approval_id    uuid PRIMARY KEY,
-    action         text NOT NULL,
-    object_type    text NOT NULL,
-    target_pk      text NOT NULL,
-    requested_by   jsonb NOT NULL,
-    params         jsonb NOT NULL,
-    approver_roles jsonb NOT NULL,
-    reason         text,
-    status         text NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
-    decided_by     jsonb,
-    decided_at     timestamptz,
-    comment        text,
-    execution_id   uuid,
-    created_at     timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.outbox (
-    event_id     bigserial PRIMARY KEY,
-    event_type   text NOT NULL,
-    execution_id uuid NOT NULL,
-    object_type  text NOT NULL,
-    target_pk    text NOT NULL,
-    payload      jsonb NOT NULL,
-    created_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
-    published_at timestamptz
-);
--- 상태 전이 기록: 객체별 상태 이력
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.state_transitions (
-    transition_id bigserial PRIMARY KEY,
-    execution_id  uuid NOT NULL,
-    action        text NOT NULL,
-    object_type   text NOT NULL,
-    target_pk     text NOT NULL,
-    property      text NOT NULL,
-    from_state    text,
-    to_state      text NOT NULL,
-    actor         jsonb NOT NULL,
-    created_at    timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE INDEX IF NOT EXISTS state_transitions_object
-    ON {ENGINE_SCHEMA}.state_transitions (object_type, target_pk);
--- 정책 판단 기록: 거부, 그리고 audit_reads 에 적은 실행자의 조회
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.policy_decisions (
-    decision_id  bigserial PRIMARY KEY,
-    actor        jsonb NOT NULL,
-    decision     text NOT NULL CHECK (decision IN ('allow', 'deny')),
-    kind         text NOT NULL,
-    object_type  text,
-    target_pk    text,
-    policy       text,
-    detail       jsonb NOT NULL DEFAULT '{{}}',
-    created_at   timestamptz NOT NULL DEFAULT clock_timestamp()
-);
--- 멱등 키: 같은 실행자가 같은 키로 보낸 요청은 한 번만 실행하고, 다시 오면 저장한 응답을 돌려준다
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.idempotency_keys (
-    actor_id         text NOT NULL,
-    key              text NOT NULL,
-    request_hash     text NOT NULL,
-    action           text NOT NULL,
-    target_pk        text NOT NULL,
-    execution_id     uuid NOT NULL,
-    response         jsonb,
-    replays          integer NOT NULL DEFAULT 0,
-    created_at       timestamptz NOT NULL DEFAULT clock_timestamp(),
-    last_replayed_at timestamptz,
-    PRIMARY KEY (actor_id, key)
-);
--- 실패 분류
-ALTER TABLE {ENGINE_SCHEMA}.action_log ADD COLUMN IF NOT EXISTS error jsonb;
--- 아웃박스 발송 상태: pending → published | dead, 재시도 횟수·다음 시도 시각·마지막 오류
-ALTER TABLE {ENGINE_SCHEMA}.outbox ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'pending';
-ALTER TABLE {ENGINE_SCHEMA}.outbox ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
-ALTER TABLE {ENGINE_SCHEMA}.outbox ADD COLUMN IF NOT EXISTS next_attempt_at timestamptz NOT NULL DEFAULT clock_timestamp();
-ALTER TABLE {ENGINE_SCHEMA}.outbox ADD COLUMN IF NOT EXISTS last_error text;
-CREATE INDEX IF NOT EXISTS outbox_pending ON {ENGINE_SCHEMA}.outbox (next_attempt_at) WHERE status = 'pending';
--- 감사 로그: 기록 순서(seq)와 해시 체인 — 기록을 지우거나 고치면 체인이 끊긴다
-ALTER TABLE {ENGINE_SCHEMA}.action_log ADD COLUMN IF NOT EXISTS seq bigserial;
-ALTER TABLE {ENGINE_SCHEMA}.action_log ADD COLUMN IF NOT EXISTS prev_hash text;
-ALTER TABLE {ENGINE_SCHEMA}.action_log ADD COLUMN IF NOT EXISTS row_hash text;
-CREATE INDEX IF NOT EXISTS action_log_seq ON {ENGINE_SCHEMA}.action_log (seq);
-CREATE INDEX IF NOT EXISTS action_log_changes ON {ENGINE_SCHEMA}.action_log USING gin (changes jsonb_path_ops);
-CREATE OR REPLACE FUNCTION {ENGINE_SCHEMA}.log_digest(prev text, r {ENGINE_SCHEMA}.action_log) RETURNS text
-LANGUAGE sql IMMUTABLE AS $$
-  SELECT encode(sha256(convert_to(coalesce(prev, '') || jsonb_build_object(
-      'execution_id', r.execution_id, 'action', r.action, 'object_type', r.object_type, 'target_pk', r.target_pk,
-      'actor', r.actor, 'params', r.params, 'status', r.status, 'messages', r.messages, 'changes', r.changes,
-      'approval_id', r.approval_id, 'error', r.error, 'created_at', extract(epoch FROM r.created_at))::text,
-      'UTF8')), 'hex')
-$$;
--- 이벤트 구독: 구독자마다 어느 이벤트를 어떻게 처리했는지
-CREATE TABLE IF NOT EXISTS {ENGINE_SCHEMA}.event_deliveries (
-    subscriber   text NOT NULL,
-    event_id     bigint NOT NULL,
-    status       text NOT NULL CHECK (status IN ('done', 'skipped')),
-    result       text,
-    execution_id uuid,
-    detail       text,
-    processed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (subscriber, event_id)
-);
--- 승인 워크플로: 기한과 변경 미리보기
-ALTER TABLE {ENGINE_SCHEMA}.approval_requests ADD COLUMN IF NOT EXISTS expires_at timestamptz;
-ALTER TABLE {ENGINE_SCHEMA}.approval_requests ADD COLUMN IF NOT EXISTS preview jsonb NOT NULL DEFAULT '[]';
--- 이전 버전에서 만든 테이블도 같은 기본값을 쓰도록
-ALTER TABLE {ENGINE_SCHEMA}.action_log        ALTER COLUMN created_at SET DEFAULT clock_timestamp();
-ALTER TABLE {ENGINE_SCHEMA}.approval_requests ALTER COLUMN created_at SET DEFAULT clock_timestamp();
-ALTER TABLE {ENGINE_SCHEMA}.outbox            ALTER COLUMN created_at SET DEFAULT clock_timestamp();
-"""
-
-
-def _json(value: Any) -> Jsonb:
-    def default(v):
-        if isinstance(v, (date, datetime, Decimal, uuid.UUID)):
-            return str(v)
-        if hasattr(v, "pk") and hasattr(v, "object_type"):     # OntoObject → 기본키
-            return v.pk
-        raise TypeError(type(v).__name__)
-    return Jsonb(value, dumps=lambda o: json.dumps(o, ensure_ascii=False, default=default))
+ENGINE_SCHEMA = _ENGINE_SCHEMA               # 예전 이름 (엔진 테이블 이름은 client.db.table() 로 얻는다)
 
 
 class ActionStop(Exception):
@@ -209,16 +71,6 @@ class _Replay(Exception):
     """같은 멱등 키의 요청 — 실행하지 않고 저장된 응답을 돌려준다"""
     def __init__(self, result: ActionResult):
         self.result = result
-
-
-def classify(e: Exception) -> tuple[bool, str]:
-    """시스템 오류 분류: (다시 시도하면 될 수 있는가, 오류 코드)
-
-    - 잠금 시간 초과·교착 상태·직렬화 실패·연결 끊김 → 일시적 (retryable)
-    - 제약 위반 등 데이터·정의 문제, 프로그램 오류 → 영구적 (같은 입력이면 다시 해도 같은 결과)
-    """
-    code = getattr(e, "sqlstate", None) or type(e).__name__
-    return isinstance(e, psycopg.OperationalError), code
 
 
 @dataclass
@@ -346,22 +198,17 @@ class ActionEngine:
     def conn(self):
         return self.client.conn
 
+    @property
+    def db(self):
+        return self.client.db
+
     def ensure_tables(self) -> None:
         """엔진 전용 테이블을 만든다. 체험 모드처럼 롤백할 트랜잭션 안에서 처음 불려도 테이블이 남도록
         별도의 짧은 연결(autocommit)에서 만든다. 최신 테이블이 이미 있으면 아무것도 하지 않는다."""
         if self._ready:
             return
-        import psycopg
-
         from .db import database_url
-        with psycopg.connect(database_url(self.client.onto, self.client._url), autocommit=True) as ddl:
-            current = ddl.execute(
-                f"""SELECT to_regclass('{ENGINE_SCHEMA}.event_deliveries') IS NOT NULL AND EXISTS (
-                        SELECT 1 FROM information_schema.columns WHERE table_schema = '{ENGINE_SCHEMA}'
-                        AND table_name = 'action_log' AND column_name = 'row_hash')""").fetchone()[0]
-            if not current:
-                ddl.execute("SET lock_timeout = '10s'")
-                ddl.execute(DDL)
+        self.db.ensure_engine_tables(database_url(self.client.onto, self.client._url))
         self._ready = True
 
     # ================================================================== 실행
@@ -396,9 +243,9 @@ class ActionEngine:
         params_in = dict(params or {})
         key = idempotency_key if (idempotency_key and not dry_run) else None
         try:
-            with self.conn.transaction(force_rollback=dry_run):
+            with self.db.transaction(force_rollback=dry_run, lock_timeout=self.lock_timeout):
                 # 잠금을 무한정 기다리지 않는다 (이 트랜잭션 안에서만 적용)
-                self.conn.execute("SELECT set_config('lock_timeout', %s, true)", (self.lock_timeout,))
+                self.db.set_lock_timeout(self.lock_timeout)
                 replay, owns_key = None, False
                 try:
                     actor = self._check_actor(actor)
@@ -449,15 +296,16 @@ class ActionEngine:
             elif isinstance(e, (FunctionError, QueryError)):
                 res.status, res.messages = "invalid", [str(e)]           # 정의·입력 문제
             else:
-                res.retryable, res.error_code = classify(e)
+                # 일시적(잠금 시간 초과·교착 상태·연결 끊김)인가, 영구적(제약 위반·프로그램 오류)인가
+                res.retryable, res.error_code = self.db.classify(e)
                 kind = "일시적 오류 — 다시 시도할 수 있습니다" if res.retryable else "다시 시도해도 같은 결과입니다"
                 res.status, res.messages = "failed", [f"{type(e).__name__}: {e}".strip(), f"({kind})"]
             res.changes, res.events, res.transitions = [], [], []
             if not dry_run:
                 try:
-                    with self.conn.transaction():
+                    with self.db.transaction():
                         self._log(res, actor, params_in)
-                except psycopg.Error:                                    # 연결이 끊긴 경우 등: 기록도 실패
+                except self.db.Error:                                    # 연결이 끊긴 경우 등: 기록도 실패
                     res.messages.append("(실패 기록을 남기지 못했습니다)")
         return res
 
@@ -473,20 +321,20 @@ class ActionEngine:
         """키를 선점한다. 이미 있으면(같은 요청의 재전송) _Replay, 다른 요청이면 invalid.
         같은 키로 동시에 들어온 두 번째 요청은 INSERT 에서 첫 트랜잭션이 끝나기를 기다린다."""
         h = self._request_hash(action, target, params, expect)
-        claimed = self.conn.execute(
-            f"""INSERT INTO {ENGINE_SCHEMA}.idempotency_keys (actor_id, key, request_hash, action, target_pk, execution_id)
+        claimed = self.db.execute(
+            f"""INSERT INTO {self.db.table('idempotency_keys')} (actor_id, key, request_hash, action, target_pk, execution_id)
                 VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (actor_id, key) DO NOTHING RETURNING key""",
             (actor["id"], key, h, action, str(target), res.execution_id)).fetchone()
         if claimed:
             return
-        prev = self.conn.execute(
-            f"SELECT * FROM {ENGINE_SCHEMA}.idempotency_keys WHERE actor_id = %s AND key = %s FOR UPDATE",
+        prev = self.db.execute(
+            f"SELECT * FROM {self.db.table('idempotency_keys')} WHERE actor_id = %s AND key = %s{self.db.for_update()}",
             (actor["id"], key)).fetchone()
         if prev["request_hash"] != h:
             raise ActionStop("invalid", [f"멱등 키 '{key}' 는 이미 다른 요청({prev['action']}({prev['target_pk']}))에 "
                                          "쓰였습니다. 새 요청에는 새 키를 쓰세요"])
-        self.conn.execute(
-            f"""UPDATE {ENGINE_SCHEMA}.idempotency_keys SET replays = replays + 1, last_replayed_at = clock_timestamp()
+        self.db.execute(
+            f"""UPDATE {self.db.table('idempotency_keys')} SET replays = replays + 1, last_replayed_at = {self.db.now_sql()}
                 WHERE actor_id = %s AND key = %s""", (actor["id"], key))
         known = {f.name for f in fields(ActionResult)}
         stored = ActionResult(**{k: v for k, v in prev["response"].items() if k in known})
@@ -494,15 +342,15 @@ class ActionEngine:
         raise _Replay(stored)
 
     def _store_key(self, key: str, actor: dict, res: ActionResult) -> None:
-        self.conn.execute(
-            f"UPDATE {ENGINE_SCHEMA}.idempotency_keys SET response = %s WHERE actor_id = %s AND key = %s",
-            (_json(res.to_dict()), actor["id"], key))
+        self.db.execute(
+            f"UPDATE {self.db.table('idempotency_keys')} SET response = %s WHERE actor_id = %s AND key = %s",
+            (self.db.json(res.to_dict()), actor["id"], key))
 
     def purge_idempotency_keys(self, older_than: str = "1d") -> int:
         """오래된 멱등 키 정리 — 클라이언트의 재시도 기간보다 길게 보관한다"""
         self.ensure_tables()
-        cur = self.conn.execute(f"DELETE FROM {ENGINE_SCHEMA}.idempotency_keys WHERE created_at < now() - %s::interval",
-                                (_duration(older_than),))
+        cond, params = self.db.older_than("created_at", _duration(older_than))
+        cur = self.db.execute(f"DELETE FROM {self.db.table('idempotency_keys')} WHERE {cond}", params)
         return cur.rowcount
 
     def candidates(self, action: str, *, actor: dict | None = None, params: dict | None = None) -> ObjectSet:
@@ -589,10 +437,10 @@ class ActionEngine:
     def history(self, object_type: str, pk: Any) -> list[dict]:
         """객체의 상태 전이 이력 (오래된 것부터)"""
         self.ensure_tables()
-        return self.conn.execute(
+        return self.db.execute(
             f"""SELECT t.created_at, t.property, t.from_state, t.to_state, t.action,
-                       t.actor->>'id' AS actor_id, t.actor->>'type' AS actor_type, t.execution_id
-                FROM {ENGINE_SCHEMA}.state_transitions t
+                       {self.db.json_text('t.actor', 'id')} AS actor_id, {self.db.json_text('t.actor', 'type')} AS actor_type, t.execution_id
+                FROM {self.db.table('state_transitions')} t
                 WHERE t.object_type = %s AND t.target_pk = %s
                 ORDER BY t.created_at, t.transition_id""", (object_type, str(pk))).fetchall()
 
@@ -633,8 +481,8 @@ class ActionEngine:
         ot = self.client.onto.object_types[act.target]
         pk_prop = ot.properties[ot.source.primary_key]
         pk = coerce(pk_prop, target, "target")
-        row = self.conn.execute(
-            sql.SQL("SELECT 1 FROM {} WHERE {} = %s" + (" FOR UPDATE" if lock else "")).format(
+        row = self.db.execute(
+            sql.SQL("SELECT 1 FROM {} WHERE {} = %s" + (self.db.for_update() if lock else "")).format(
                 sql.Identifier(ot.source.table), sql.Identifier(pk_prop.column or ot.source.primary_key)),
             (pk,)).fetchone()
         if row is None:
@@ -732,7 +580,7 @@ class ActionEngine:
     def _preview(self, act: Action, ts: ObjectSet, params: dict, actor: dict, res: ActionResult) -> list[dict]:
         """승인자가 볼 변경 미리보기: edits 를 실제로 실행한 뒤 이 부분만 롤백한다 (dry-run 과 같은 방식)"""
         tmp = ActionResult("completed", res.action, act.target, res.target, res.execution_id)
-        with self.conn.transaction(force_rollback=True):
+        with self.db.transaction(force_rollback=True):
             for edit in act.edits:
                 tmp.changes += self._apply_edit(act, edit, ts, params, actor, tmp)
         return json.loads(json.dumps(tmp.changes, ensure_ascii=False, default=str))
@@ -770,24 +618,24 @@ class ActionEngine:
                           preview: list[dict], res: ActionResult) -> tuple[str, datetime | None, str | None]:
         """(approval_id, 기한, 이미 있던 요청의 요청자). 같은 대상·같은 입력의 승인 요청이 기한 안에서
         대기 중이면 새로 만들지 않고 그것을 돌려준다 (업무 규칙에 의한 중복 방지)"""
-        dup = self.conn.execute(
-            f"""SELECT approval_id, expires_at, requested_by FROM {ENGINE_SCHEMA}.approval_requests
+        dup = self.db.execute(
+            f"""SELECT approval_id, expires_at, requested_by FROM {self.db.table('approval_requests')}
                 WHERE status = 'pending' AND action = %s AND target_pk = %s AND params = %s
                   AND (expires_at IS NULL OR expires_at >= %s)
                 ORDER BY created_at LIMIT 1""",
-            (action, str(target), _json(params), self.client.now())).fetchone()
+            (action, str(target), self.db.json(params), self.client.now())).fetchone()
         if dup:
             exp = dup["expires_at"].replace(tzinfo=None) if dup["expires_at"] else None
             return str(dup["approval_id"]), exp, dup["requested_by"].get("id")
         approval_id = str(uuid.uuid4())
         expires = self.client.now() + _duration(act.approval.expires_in) if act.approval.expires_in else None
-        self.conn.execute(
-            f"""INSERT INTO {ENGINE_SCHEMA}.approval_requests
+        self.db.execute(
+            f"""INSERT INTO {self.db.table('approval_requests')}
                 (approval_id, action, object_type, target_pk, requested_by, params, approver_roles, reason, status,
                  expires_at, preview)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)""",
-            (approval_id, action, act.target, str(target), _json(actor), _json(params),
-             _json(act.approval.approver_roles), act.approval.reason, expires, _json(preview)))
+            (approval_id, action, act.target, str(target), self.db.json(actor), self.db.json(params),
+             self.db.json(act.approval.approver_roles), act.approval.reason, expires, self.db.json(preview)))
         # 승인자에게 알리는 이벤트 — 요청과 같은 트랜잭션에 outbox 로 (실제 발송은 발송 작업자가)
         self._event("approval_requested", res.execution_id, act.target, target,
                     {"approval_id": approval_id, "action": action, "requested_by": actor,
@@ -796,19 +644,19 @@ class ActionEngine:
         return approval_id, expires, None
 
     def _event(self, event_type: str, execution_id: str, object_type: str, target_pk: Any, payload: dict) -> None:
-        self.conn.execute(
-            f"""INSERT INTO {ENGINE_SCHEMA}.outbox (event_type, execution_id, object_type, target_pk, payload)
-                VALUES (%s, %s, %s, %s, %s)""", (event_type, execution_id, object_type, str(target_pk), _json(payload)))
+        self.db.execute(
+            f"""INSERT INTO {self.db.table('outbox')} (event_type, execution_id, object_type, target_pk, payload)
+                VALUES (%s, %s, %s, %s, %s)""", (event_type, execution_id, object_type, str(target_pk), self.db.json(payload)))
 
     def expire_stale(self, actor: dict | None = None) -> list[str]:
         """기한이 지난 대기 요청을 만료로 닫는다 (스케줄러가 주기적으로 부르는 시스템 작업)"""
         self.ensure_tables()
         actor = actor or SYSTEM
         closed = []
-        with self.conn.transaction():
-            rows = self.conn.execute(
-                f"""SELECT approval_id, action, object_type, target_pk, expires_at FROM {ENGINE_SCHEMA}.approval_requests
-                    WHERE status = 'pending' AND expires_at < %s ORDER BY expires_at FOR UPDATE SKIP LOCKED""",
+        with self.db.transaction():
+            rows = self.db.execute(
+                f"""SELECT approval_id, action, object_type, target_pk, expires_at FROM {self.db.table('approval_requests')}
+                    WHERE status = 'pending' AND expires_at < %s ORDER BY expires_at{self.db.for_update(skip_locked=True)}""",
                 (self.client.now(),)).fetchall()
             for r in rows:
                 self._close_approval(str(r["approval_id"]), "expired", actor, "기한 초과", None)
@@ -820,26 +668,26 @@ class ActionEngine:
 
     def _close_approval(self, approval_id: str, status: str, actor: dict, comment: str | None,
                         execution_id: str | None) -> None:
-        self.conn.execute(
-            f"""UPDATE {ENGINE_SCHEMA}.approval_requests
-                SET status = %s, decided_by = %s, decided_at = clock_timestamp(), comment = %s, execution_id = %s
+        self.db.execute(
+            f"""UPDATE {self.db.table('approval_requests')}
+                SET status = %s, decided_by = %s, decided_at = {self.db.now_sql()}, comment = %s, execution_id = %s
                 WHERE approval_id = %s""",
-            (status, _json(actor), comment, execution_id, approval_id))
+            (status, self.db.json(actor), comment, execution_id, approval_id))
 
     def pending_approvals(self) -> list[dict]:
         self.ensure_tables()
-        return self.conn.execute(
+        return self.db.execute(
             f"""SELECT *, (expires_at IS NOT NULL AND expires_at < %s) AS overdue
-                FROM {ENGINE_SCHEMA}.approval_requests WHERE status = 'pending' ORDER BY created_at""",
+                FROM {self.db.table('approval_requests')} WHERE status = 'pending' ORDER BY created_at""",
             (self.client.now(),)).fetchall()
 
     def decide(self, approval_id: str, approver: dict, approve: bool = True,
                comment: str | None = None) -> ActionResult:
         """승인 요청 처리. 승인하면 '요청한 실행자'의 권한으로 Action 을 다시 검사·실행한다."""
         self.ensure_tables()
-        with self.conn.transaction():
-            req = self.conn.execute(
-                f"SELECT * FROM {ENGINE_SCHEMA}.approval_requests WHERE approval_id = %s FOR UPDATE",
+        with self.db.transaction():
+            req = self.db.execute(
+                f"SELECT * FROM {self.db.table('approval_requests')} WHERE approval_id = %s{self.db.for_update()}",
                 (approval_id,)).fetchone()
             if req is None or req["status"] != "pending":
                 raise QueryError(f"처리할 수 있는 승인 요청이 아닙니다: {approval_id}"
@@ -918,11 +766,15 @@ class ActionEngine:
         # 대상 객체는 1단계에서 잠갔지만 링크로 이어진 객체는 여기서 처음 잠근다.
         cols = sql.SQL(", ").join(sql.SQL("{} AS {}").format(
             sql.Identifier(ot.properties[k].column or k), sql.Identifier(k)) for k in [pk_name, *values])
-        locked = {r[pk_name]: r for r in self.conn.execute(
-            sql.SQL("SELECT {} FROM {} WHERE {} = ANY(%s) ORDER BY {} FOR UPDATE").format(   # 잠금 순서 고정
+        in_pks, pks = self.db.any_of([o.pk for o in objs])
+        locked = {r[pk_name]: r for r in self.db.execute(
+            sql.SQL("SELECT {} FROM {} WHERE {} " + in_pks + " ORDER BY {}" + self.db.for_update()).format(   # 잠금 순서 고정
                 cols, sql.Identifier(ot.source.table), sql.Identifier(pk_col), sql.Identifier(pk_col)),
-            ([o.pk for o in objs],))}
+            pks)}
         conflicts = []
+        if self.db.converts_values:                  # 읽은 값(before)과 같은 타입으로 맞춰 비교한다
+            locked = {pk: {k: self.db.to_python(ot.properties[k].type, v) for k, v in r.items()}
+                      for pk, r in locked.items()}
         for o in objs:
             now = locked.get(o.pk)
             if now is None:
@@ -947,10 +799,10 @@ class ActionEngine:
                                         "from": before, "to": after})
         assignments = sql.SQL(", ").join(
             sql.SQL("{} = %s").format(sql.Identifier(ot.properties[k].column or k)) for k in values)
-        self.conn.execute(
-            sql.SQL("UPDATE {} SET {} WHERE {} = ANY(%s)").format(
+        self.db.execute(
+            sql.SQL("UPDATE {} SET {} WHERE {} " + in_pks).format(
                 sql.Identifier(ot.source.table), assignments, sql.Identifier(pk_col)),
-            (*values.values(), [o.pk for o in objs]))
+            (*values.values(), *pks))
         return [{"op": "update", "object_type": otype, "pk": o.pk,
                  "before": {k: o.properties.get(k) for k in values}, "after": values} for o in objs]
 
@@ -971,7 +823,7 @@ class ActionEngine:
         if missing:
             raise QueryError(f"{otype} 생성에 필수 속성 {missing} 의 값이 없습니다")
         cols = [ot.properties[k].column or k for k in values]
-        self.conn.execute(
+        self.db.execute(
             sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
                 sql.Identifier(ot.source.table), sql.SQL(", ").join(map(sql.Identifier, cols)),
                 sql.SQL(", ").join(sql.Placeholder() * len(values))),
@@ -983,12 +835,8 @@ class ActionEngine:
 
     def _next_id(self, table: str, pk_col: str, prefix: str) -> str:
         """T00507 → T00508. 동시에 두 Action 이 같은 번호를 받지 않도록 트랜잭션 잠금을 건다"""
-        self.conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"minionto:{table}",))
-        row = self.conn.execute(
-            sql.SQL("SELECT max({c}) AS m FROM {t} WHERE {c} ~ %s").format(
-                c=sql.Identifier(pk_col), t=sql.Identifier(table)),
-            (f"^{prefix}[0-9]+$",)).fetchone()
-        last = row["m"]
+        self.db.serialize(f"minionto:{table}")
+        last = self.db.max_prefixed_id(table, pk_col, prefix)
         width = len(last) - len(prefix) if last else 5
         n = int(last[len(prefix):]) + 1 if last else 1
         return f"{prefix}{n:0{width}d}"
@@ -996,12 +844,12 @@ class ActionEngine:
     # ------------------------------------------------------------------ 6단계: 이벤트·감사
     def _record_transitions(self, res: ActionResult, actor: dict) -> None:
         for t in res.transitions:
-            self.conn.execute(
-                f"""INSERT INTO {ENGINE_SCHEMA}.state_transitions
+            self.db.execute(
+                f"""INSERT INTO {self.db.table('state_transitions')}
                     (execution_id, action, object_type, target_pk, property, from_state, to_state, actor)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
                 (res.execution_id, res.action, t["object_type"], str(t["pk"]), t["property"],
-                 t["from"], t["to"], _json(actor)))
+                 t["from"], t["to"], self.db.json(actor)))
 
     def _emit(self, act: Action, res: ActionResult, target: Any, params: dict, actor: dict) -> list[str]:
         for event in act.emits:
@@ -1011,21 +859,19 @@ class ActionEngine:
 
     def _log(self, res: ActionResult, actor: dict, params: dict) -> None:
         error = {"code": res.error_code, "retryable": res.retryable} if res.error_code else None
-        self.conn.execute(
-            f"""INSERT INTO {ENGINE_SCHEMA}.action_log
+        self.db.execute(
+            f"""INSERT INTO {self.db.table('action_log')}
                 (execution_id, action, object_type, target_pk, actor, params, status, messages, changes, approval_id,
                  error)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            (res.execution_id, res.action, res.object_type, str(res.target), _json(actor), _json(params),
-             res.status, _json(res.messages), _json(res.changes), res.approval_id,
-             _json(error) if error else None))
+            (res.execution_id, res.action, res.object_type, str(res.target), self.db.json(actor), self.db.json(params),
+             res.status, self.db.json(res.messages), self.db.json(res.changes), res.approval_id,
+             self.db.json(error) if error else None))
         # 해시 체인: 직전 기록의 해시와 이 기록의 내용으로 해시를 만든다.
         # 기록 순서가 섞이지 않도록 트랜잭션 잠금으로 기록을 한 줄로 세운다(커밋까지 유지).
-        self.conn.execute("SELECT pg_advisory_xact_lock(hashtext('minionto:action_log'))")
-        prev = self.conn.execute(
-            f"""SELECT row_hash FROM {ENGINE_SCHEMA}.action_log WHERE row_hash IS NOT NULL
+        self.db.serialize("minionto:action_log")
+        prev = self.db.execute(
+            f"""SELECT row_hash FROM {self.db.table('action_log')} WHERE row_hash IS NOT NULL
                 ORDER BY seq DESC LIMIT 1""").fetchone()
         prev_hash = prev["row_hash"] if prev else None
-        self.conn.execute(
-            f"""UPDATE {ENGINE_SCHEMA}.action_log l SET prev_hash = %s, row_hash = {ENGINE_SCHEMA}.log_digest(%s, l)
-                WHERE execution_id = %s""", (prev_hash, prev_hash, res.execution_id))
+        self.db.set_row_hash(res.execution_id, prev_hash)

@@ -18,11 +18,9 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .actions import ENGINE_SCHEMA as S
 
 if TYPE_CHECKING:
     from .objects import OntologyClient
@@ -58,17 +56,17 @@ class AuditLog:
         client.actions.ensure_tables()
 
     def _q(self, sql: str, *args) -> list[dict]:
-        return self.client.conn.execute(sql, args).fetchall()
+        return self.client.db.execute(sql, args).fetchall()
 
     # ------------------------------------------------------------------ 객체별 이력
     def object_history(self, object_type: str, pk: Any) -> list[Entry]:
         """이 객체를 대상으로 한 실행, 이 객체를 바꾼 실행(다른 객체가 대상이어도), 상태 전이, 승인, 이벤트, 정책 판단"""
         pk = str(pk)
         out: list[Entry] = []
-        probe = json.dumps([{"object_type": object_type, "pk": pk}], ensure_ascii=False)
-        for r in self._q(f"""SELECT * FROM {S}.action_log
-                             WHERE (object_type = %s AND target_pk = %s) OR changes @> %s::jsonb
-                             ORDER BY seq""", object_type, pk, probe):
+        touched, probe = self.client.db.json_has_change("changes", object_type, pk)
+        for r in self._q(f"""SELECT * FROM {self.client.db.table('action_log')}
+                             WHERE (object_type = %s AND target_pk = %s) OR {touched}
+                             ORDER BY seq""", object_type, pk, *probe):
             mine = [c for c in r["changes"] if c["object_type"] == object_type and str(c["pk"]) == pk]
             who = f"{r['actor'].get('id')}({r['actor'].get('type')})"
             what = "; ".join(_diff(c) for c in mine) if mine else (r["messages"][0] if r["messages"] else "")
@@ -76,18 +74,18 @@ class AuditLog:
                 f" ← {r['object_type']}({r['target_pk']}) 대상"
             out.append(Entry(r["created_at"], "action", f"{r['action']} [{r['status']}] {who}{via}: {what}",
                              str(r["execution_id"])))
-        for r in self._q(f"""SELECT * FROM {S}.approval_requests WHERE object_type = %s AND target_pk = %s""",
+        for r in self._q(f"""SELECT * FROM {self.client.db.table('approval_requests')} WHERE object_type = %s AND target_pk = %s""",
                          object_type, pk):
             out.append(Entry(r["created_at"], "approval",
                              f"{r['action']} 승인 요청 {r['requested_by'].get('id')} → {r['status']}"
                              + (f" ({r['decided_by'].get('id')})" if r["decided_by"] else ""), str(r["approval_id"])))
-        for r in self._q(f"""SELECT o.*, coalesce(l.created_at, o.created_at) AS at FROM {S}.outbox o
-                             LEFT JOIN {S}.action_log l ON l.execution_id = o.execution_id
+        for r in self._q(f"""SELECT o.*, coalesce(l.created_at, o.created_at) AS at FROM {self.client.db.table('outbox')} o
+                             LEFT JOIN {self.client.db.table('action_log')} l ON l.execution_id = o.execution_id
                              WHERE o.object_type = %s AND o.target_pk = %s""", object_type, pk):
             out.append(Entry(r["at"], "event",                     # 이벤트는 그것을 낸 실행의 시각으로
                              f"#{r['event_id']} {r['event_type']} [{r['status']}, 시도 {r['attempts']}]",
                              str(r["event_id"])))
-        for r in self._q(f"""SELECT * FROM {S}.policy_decisions WHERE object_type = %s AND target_pk = %s""",
+        for r in self._q(f"""SELECT * FROM {self.client.db.table('policy_decisions')} WHERE object_type = %s AND target_pk = %s""",
                          object_type, pk):
             out.append(Entry(r["created_at"], "policy",
                              f"{r['decision']} {r['kind']} {r['actor'].get('id')} ({r['policy']})"))
@@ -96,7 +94,7 @@ class AuditLog:
     # ------------------------------------------------------------------ 실행 하나의 추적
     def trace(self, execution_id: str) -> dict:
         """실행 하나에서 이어진 기록: 실행자(토큰) → 실행 → 상태 전이 → 이벤트 → 발송·구독 → 후속 실행"""
-        run = self._q(f"SELECT * FROM {S}.action_log WHERE execution_id = %s", execution_id)
+        run = self._q(f"SELECT * FROM {self.client.db.table('action_log')} WHERE execution_id = %s", execution_id)
         if not run:
             return {}
         run = run[0]
@@ -104,18 +102,18 @@ class AuditLog:
                                                  "messages", "approval_id", "created_at")},
                "changes": run["changes"],
                "transitions": self._q(f"""SELECT object_type, target_pk, from_state, to_state
-                                          FROM {S}.state_transitions WHERE execution_id = %s
+                                          FROM {self.client.db.table('state_transitions')} WHERE execution_id = %s
                                           ORDER BY transition_id""", execution_id),
                "approval": None, "events": []}
         if run["approval_id"]:
-            out["approval"] = self._q(f"""SELECT status, requested_by->>'id' AS requested_by,
-                                              decided_by->>'id' AS decided_by, comment
-                                          FROM {S}.approval_requests WHERE approval_id = %s""", run["approval_id"])
+            out["approval"] = self._q(f"""SELECT status, {self.client.db.json_text('requested_by', 'id')} AS requested_by,
+                                              {self.client.db.json_text('decided_by', 'id')} AS decided_by, comment
+                                          FROM {self.client.db.table('approval_requests')} WHERE approval_id = %s""", run["approval_id"])
         records = [(n, ot) for n, ot in self.client.onto.object_types.items() if ot.event_property]
-        for ev in self._q(f"""SELECT event_id, event_type, status, attempts, published_at FROM {S}.outbox
+        for ev in self._q(f"""SELECT event_id, event_type, status, attempts, published_at FROM {self.client.db.table('outbox')}
                               WHERE execution_id = %s ORDER BY event_id""", execution_id):
             ev["deliveries"] = self._q(f"""SELECT subscriber, status, result, execution_id, detail
-                                          FROM {S}.event_deliveries WHERE event_id = %s""", ev["event_id"])
+                                          FROM {self.client.db.table('event_deliveries')} WHERE event_id = %s""", ev["event_id"])
             ev["notifications"] = []                      # 발송 결과 객체 (event_property 를 선언한 객체 타입)
             for n, ot in records:
                 found = self.client.objects(n).where(**{ot.event_property: ev["event_id"]}) \
@@ -124,17 +122,11 @@ class AuditLog:
             out["events"].append(ev)
         return out
 
-    def _has_table(self, name: str) -> bool:
-        return self._q("SELECT to_regclass(%s) IS NOT NULL AS ok", name)[0]["ok"]
-
     # ------------------------------------------------------------------ 완전성 점검
     def verify(self) -> list[Finding]:
         found: list[Finding] = []
         # 1) 해시 체인: 기록을 고치면 다시 계산한 해시가, 지우면 다음 기록의 prev_hash 가 맞지 않는다
-        rows = self._q(f"""SELECT seq, execution_id, action, prev_hash, row_hash,
-                                  {S}.log_digest(prev_hash, l) AS recomputed,
-                                  lag(row_hash) OVER (ORDER BY seq) AS actual_prev
-                           FROM {S}.action_log l WHERE row_hash IS NOT NULL ORDER BY seq""")
+        rows = self.client.db.chain_rows()
         for i, r in enumerate(rows):
             if r["recomputed"] != r["row_hash"]:
                 found.append(Finding("chain", f"seq {r['seq']} {r['action']}: 기록 내용이 해시와 다릅니다 (변조)"))
@@ -146,18 +138,19 @@ class AuditLog:
         machines = {n: ot.state_machine.property for n, ot in self.client.onto.object_types.items()
                     if ot.state_machine}
         for r in self._q(f"""SELECT l.execution_id, l.action, l.changes,
-                                    (SELECT count(*) FROM {S}.state_transitions t
+                                    (SELECT count(*) FROM {self.client.db.table('state_transitions')} t
                                      WHERE t.execution_id = l.execution_id) AS n
-                             FROM {S}.action_log l WHERE l.status = 'completed'"""):
+                             FROM {self.client.db.table('action_log')} l WHERE l.status = 'completed'"""):
             need = sum(1 for c in r["changes"] if machines.get(c["object_type"]) in c["after"])
             if need > r["n"]:
                 found.append(Finding("transitions", f"{r['action']} {str(r['execution_id'])[:8]}: 상태 변경 "
                                                     f"{need}건 중 전이 기록 {r['n']}건"))
         # 3) 이벤트의 출처: 실행에서 나온 이벤트는 실행 기록이 있어야 한다
-        for r in self._q(f"""SELECT o.event_id, o.event_type FROM {S}.outbox o
-                             WHERE NOT (o.event_type = ANY(%s)) AND NOT EXISTS (
-                                 SELECT 1 FROM {S}.action_log l WHERE l.execution_id = o.execution_id)""",
-                         sorted(ENGINE_EVENTS)):
+        engine_events, params = self.client.db.any_of(sorted(ENGINE_EVENTS))
+        for r in self._q(f"""SELECT o.event_id, o.event_type FROM {self.client.db.table('outbox')} o
+                             WHERE NOT (o.event_type {engine_events}) AND NOT EXISTS (
+                                 SELECT 1 FROM {self.client.db.table('action_log')} l WHERE l.execution_id = o.execution_id)""",
+                         *params):
             found.append(Finding("events", f"#{r['event_id']} {r['event_type']}: 이벤트를 만든 실행 기록이 없습니다"))
         # 4) 엔진 밖 변경: 마지막으로 기록된 값(after)과 지금 DB 값이 다르다
         found += self._drift()
@@ -165,7 +158,7 @@ class AuditLog:
 
     def _drift(self) -> list[Finding]:
         last: dict[tuple[str, str], dict] = {}
-        for r in self._q(f"SELECT changes FROM {S}.action_log WHERE status = 'completed' ORDER BY seq"):
+        for r in self._q(f"SELECT changes FROM {self.client.db.table('action_log')} WHERE status = 'completed' ORDER BY seq"):
             for c in r["changes"]:
                 last.setdefault((c["object_type"], str(c["pk"])), {}).update(c["after"])
         found = []
@@ -190,18 +183,18 @@ class AuditLog:
     # ------------------------------------------------------------------ 운영 지표
     def metrics(self) -> dict:
         m: dict[str, Any] = {}
-        m["actions"] = self._q(f"""SELECT actor->>'type' AS actor_type, status, count(*) AS n FROM {S}.action_log
+        m["actions"] = self._q(f"""SELECT {self.client.db.json_text('actor', 'type')} AS actor_type, status, count(*) AS n FROM {self.client.db.table('action_log')}
                                    GROUP BY 1, 2 ORDER BY 1, 2""")
         m["approvals"] = self._q(f"""SELECT status, count(*) AS n,
-                                        round(avg(extract(epoch FROM decided_at - created_at))::numeric, 1) AS avg_sec
-                                     FROM {S}.approval_requests GROUP BY 1 ORDER BY 1""")
-        m["outbox"] = self._q(f"SELECT status, count(*) AS n FROM {S}.outbox GROUP BY 1 ORDER BY 1")
-        m["deliveries"] = self._q(f"""SELECT subscriber, status, result, count(*) AS n FROM {S}.event_deliveries
+                                        {self.client.db.avg_seconds_sql('decided_at', 'created_at')} AS avg_sec
+                                     FROM {self.client.db.table('approval_requests')} GROUP BY 1 ORDER BY 1""")
+        m["outbox"] = self._q(f"SELECT status, count(*) AS n FROM {self.client.db.table('outbox')} GROUP BY 1 ORDER BY 1")
+        m["deliveries"] = self._q(f"""SELECT subscriber, status, result, count(*) AS n FROM {self.client.db.table('event_deliveries')}
                                       GROUP BY 1, 2, 3 ORDER BY 1, 2, 3""")
-        m["policy"] = self._q(f"""SELECT decision, kind, count(*) AS n FROM {S}.policy_decisions
+        m["policy"] = self._q(f"""SELECT decision, kind, count(*) AS n FROM {self.client.db.table('policy_decisions')}
                                   GROUP BY 1, 2 ORDER BY 1, 2""")
         m["idempotency"] = self._q(f"""SELECT count(*) AS keys, coalesce(sum(replays), 0) AS replays
-                                       FROM {S}.idempotency_keys""")[0]
+                                       FROM {self.client.db.table('idempotency_keys')}""")[0]
         return m
 
 

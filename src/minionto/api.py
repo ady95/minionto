@@ -176,7 +176,8 @@ def create_app(served: list[Served] | dict[str, Served], *, api_keys: dict[str, 
             client.close()
 
     connect = connect or default_connect
-    app = FastAPI(title="MiniOnto Ontology API", version="0.1.0",
+    from . import __version__
+    app = FastAPI(title="MiniOnto Ontology API", version=__version__,
                   description="온톨로지 객체 조회·Function·Action 실행 API (교육용)")
     bearer = HTTPBearer(auto_error=False)
 

@@ -194,7 +194,8 @@ class MiniOntoMCP:
         instructions = GUIDELINES
         if self.stdio_principal is not None:             # stdio 는 실행자가 정해져 있으므로 컨텍스트까지
             instructions += "\n\n# 온톨로지\n" + self.context(self.stdio_principal)
-        return Server(f"minionto-{self.name}", version="0.1.0", instructions=instructions,
+        from . import __version__
+        return Server(f"minionto-{self.name}", version=__version__, instructions=instructions,
                       on_list_tools=on_list_tools, on_call_tool=on_call_tool,
                       on_list_resources=on_list_resources, on_read_resource=on_read_resource,
                       on_list_prompts=on_list_prompts, on_get_prompt=on_get_prompt)

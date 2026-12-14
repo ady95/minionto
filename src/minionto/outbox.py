@@ -11,7 +11,7 @@ Action 은 '보낼 것'을 변경과 같은 트랜잭션에 outbox 로 남기기
 - 적어도 한 번(at-least-once): 보낸 뒤 '보냈음'을 커밋하기 전에 죽으면 다시 보낸다. 그래서 외부 호출에는
   이벤트 ID 로 만든 멱등 키(outbox-<event_id>)를 붙이고, 외부 시스템이 중복을 걸러야 한다.
 - 대상별 순서: 같은 객체(object_type, target_pk)의 이벤트는 앞의 것이 끝나야(published·dead) 다음 것을 보낸다.
-- 여러 작업자: FOR UPDATE SKIP LOCKED 로 다른 작업자가 잡은 이벤트는 건너뛴다.
+- 여러 작업자: 행 잠금(잠긴 행은 건너뛰기)으로 다른 작업자가 잡은 이벤트는 건너뛴다.
 - 재시도와 포기: 일시적 실패는 지수 백오프로 다시, max_attempts 를 넘거나 영구 실패면 dead (사람이 처리).
 """
 
@@ -21,7 +21,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .actions import ENGINE_SCHEMA
 
 if TYPE_CHECKING:
     from .objects import OntologyClient
@@ -81,6 +80,10 @@ class OutboxDispatcher:
     def conn(self):
         return self.client.conn
 
+    @property
+    def db(self):
+        return self.client.db
+
     @staticmethod
     def idempotency_key(event: dict) -> str:
         return f"outbox-{event['event_id']}"
@@ -90,17 +93,18 @@ class OutboxDispatcher:
         """보낼 차례인 이벤트를 한 묶음 처리한다. 묶음 전체가 한 트랜잭션이다."""
         self.client.actions.ensure_tables()
         types = list(self.handlers)
+        handled, params = self.db.any_of(types)
         outcomes: list[Outcome] = []
-        with self.conn.transaction():
-            events = self.conn.execute(
-                f"""SELECT o.* FROM {ENGINE_SCHEMA}.outbox o
-                    WHERE o.status = 'pending' AND o.event_type = ANY(%s) AND o.next_attempt_at <= clock_timestamp()
+        with self.db.transaction():
+            events = self.db.execute(
+                f"""SELECT o.* FROM {self.db.table('outbox')} o
+                    WHERE o.status = 'pending' AND o.event_type {handled} AND o.next_attempt_at <= {self.db.now_sql()}
                       AND NOT EXISTS (                       -- 같은 대상의 앞선 이벤트가 아직 끝나지 않았으면 기다린다
-                          SELECT 1 FROM {ENGINE_SCHEMA}.outbox p
+                          SELECT 1 FROM {self.db.table('outbox')} p
                           WHERE p.object_type = o.object_type AND p.target_pk = o.target_pk
-                            AND p.event_id < o.event_id AND p.status = 'pending' AND p.event_type = ANY(%s))
+                            AND p.event_id < o.event_id AND p.status = 'pending' AND p.event_type {handled})
                     ORDER BY o.event_id LIMIT %s
-                    FOR UPDATE SKIP LOCKED""", (types, types, self.batch)).fetchall()
+                    {self.db.for_update(skip_locked=True).lstrip()}""", (*params, *params, self.batch)).fetchall()
             for ev in events:
                 outcomes.append(self._deliver(ev))
         return outcomes
@@ -119,9 +123,10 @@ class OutboxDispatcher:
         return outcomes
 
     def pending(self) -> int:
-        return self.conn.execute(
-            f"SELECT count(*) AS n FROM {ENGINE_SCHEMA}.outbox WHERE status = 'pending' AND event_type = ANY(%s)",
-            (list(self.handlers),)).fetchone()["n"]
+        handled, params = self.db.any_of(list(self.handlers))
+        return self.db.execute(
+            f"SELECT count(*) AS n FROM {self.db.table('outbox')} WHERE status = 'pending' AND event_type {handled}",
+            params).fetchone()["n"]
 
     # ------------------------------------------------------------------ 이벤트 하나
     def _deliver(self, ev: dict) -> Outcome:
@@ -140,10 +145,10 @@ class OutboxDispatcher:
             (" (외부에서 중복으로 걸러짐)" if delivery.duplicate else "")
         note = None
         if self.on_delivered:
-            with self.conn.transaction():                 # 결과 기록(Action)이 실패해도 발송 사실은 남긴다
+            with self.db.transaction():                 # 결과 기록(Action)이 실패해도 발송 사실은 남긴다
                 note = self.on_delivered(ev, delivery)
-        self.conn.execute(
-            f"""UPDATE {ENGINE_SCHEMA}.outbox SET status = 'published', published_at = clock_timestamp(),
+        self.db.execute(
+            f"""UPDATE {self.db.table('outbox')} SET status = 'published', published_at = {self.db.now_sql()},
                 attempts = %s, last_error = %s WHERE event_id = %s""", (attempts, note, ev["event_id"]))
         return out
 
@@ -151,20 +156,20 @@ class OutboxDispatcher:
         out.detail = error
         if retryable and out.attempts < self.max_attempts:
             delay = self.backoff * 2 ** (out.attempts - 1)
-            self.conn.execute(
-                f"""UPDATE {ENGINE_SCHEMA}.outbox SET attempts = %s, last_error = %s,
-                    next_attempt_at = clock_timestamp() + make_interval(secs => %s) WHERE event_id = %s""",
+            self.db.execute(
+                f"""UPDATE {self.db.table('outbox')} SET attempts = %s, last_error = %s,
+                    next_attempt_at = {self.db.now_plus_seconds_sql()} WHERE event_id = %s""",
                 (out.attempts, error, delay, ev["event_id"]))
             out.result, out.extra["next_in"] = "retry", delay
             out.detail += f" — {delay:g}초 뒤 다시"
             return out
-        self.conn.execute(
-            f"""UPDATE {ENGINE_SCHEMA}.outbox SET status = 'dead', attempts = %s, last_error = %s
+        self.db.execute(
+            f"""UPDATE {self.db.table('outbox')} SET status = 'dead', attempts = %s, last_error = %s
                 WHERE event_id = %s""", (out.attempts, error, ev["event_id"]))
         out.result = "dead"
         out.detail += " — 포기(사람이 처리)" if retryable else " — 다시 보내도 안 됨(사람이 처리)"
         if self.on_dead:
-            with self.conn.transaction():
+            with self.db.transaction():
                 self.on_dead(ev, error)
         return out
 
@@ -173,16 +178,16 @@ class OutboxDispatcher:
 def outbox_rows(client: OntologyClient, status: str | None = None, limit: int = 50) -> list[dict]:
     client.actions.ensure_tables()
     q = f"""SELECT event_id, event_type, object_type, target_pk, status, attempts, next_attempt_at,
-                   published_at, last_error FROM {ENGINE_SCHEMA}.outbox"""
+                   published_at, last_error FROM {client.db.table('outbox')}"""
     if status:
-        return client.conn.execute(q + " WHERE status = %s ORDER BY event_id LIMIT %s", (status, limit)).fetchall()
-    return client.conn.execute(q + " ORDER BY event_id LIMIT %s", (limit,)).fetchall()
+        return client.db.execute(q + " WHERE status = %s ORDER BY event_id LIMIT %s", (status, limit)).fetchall()
+    return client.db.execute(q + " ORDER BY event_id LIMIT %s", (limit,)).fetchall()
 
 
 def requeue(client: OntologyClient, event_id: int) -> bool:
     """dead 이벤트를 다시 보낼 차례로 되돌린다 (원인을 고친 뒤 사람이 실행)"""
     client.actions.ensure_tables()
-    cur = client.conn.execute(
-        f"""UPDATE {ENGINE_SCHEMA}.outbox SET status = 'pending', attempts = 0, next_attempt_at = clock_timestamp()
+    cur = client.db.execute(
+        f"""UPDATE {client.db.table('outbox')} SET status = 'pending', attempts = 0, next_attempt_at = {client.db.now_sql()}
             WHERE event_id = %s AND status = 'dead'""", (event_id,))
     return cur.rowcount == 1

@@ -26,7 +26,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .actions import ENGINE_SCHEMA as S
 
 if TYPE_CHECKING:
     from .objects import OntologyClient
@@ -59,10 +58,10 @@ class SubscriptionRunner:
         self.client.actions.ensure_tables()
         out: list[Handled] = []
         for name, sub in self.subs.items():
-            events = self.client.conn.execute(
-                f"""SELECT o.* FROM {S}.outbox o
+            events = self.client.db.execute(
+                f"""SELECT o.* FROM {self.client.db.table('outbox')} o
                     WHERE o.event_type = %s AND NOT EXISTS (
-                        SELECT 1 FROM {S}.event_deliveries d WHERE d.subscriber = %s AND d.event_id = o.event_id)
+                        SELECT 1 FROM {self.client.db.table('event_deliveries')} d WHERE d.subscriber = %s AND d.event_id = o.event_id)
                     ORDER BY o.event_id LIMIT %s""", (sub.event, name, self.batch)).fetchall()
             for ev in events:
                 try:
@@ -74,10 +73,10 @@ class SubscriptionRunner:
         return out
 
     def _handle(self, name: str, sub, ev: dict) -> Handled | None:
-        conn, a = self.client.conn, self.client.actions
-        with conn.transaction():
-            claimed = conn.execute(                                 # 다른 실행기와 겹치면 먼저 잡은 쪽이 처리
-                f"""INSERT INTO {S}.event_deliveries (subscriber, event_id, status) VALUES (%s, %s, 'skipped')
+        db, a = self.client.db, self.client.actions
+        with db.transaction():
+            claimed = db.execute(                                 # 다른 실행기와 겹치면 먼저 잡은 쪽이 처리
+                f"""INSERT INTO {self.client.db.table('event_deliveries')} (subscriber, event_id, status) VALUES (%s, %s, 'skipped')
                     ON CONFLICT DO NOTHING RETURNING event_id""", (name, ev["event_id"])).fetchone()
             if not claimed:
                 return None
@@ -94,11 +93,11 @@ class SubscriptionRunner:
                         raise _Retry()                              # 기록을 롤백해 다음에 다시 처리
                     h.status, h.result = "done", res.status + (" (replayed)" if res.replayed else "")
                     h.detail = res.messages[0] if res.messages else ""
-                    conn.execute(f"UPDATE {S}.event_deliveries SET execution_id = %s WHERE subscriber = %s "
+                    db.execute(f"UPDATE {self.client.db.table('event_deliveries')} SET execution_id = %s WHERE subscriber = %s "
                                  "AND event_id = %s", (res.execution_id, name, ev["event_id"]))
                 else:
                     h.result, h.detail = chk.status, chk.messages[0] if chk.messages else ""
-            conn.execute(f"""UPDATE {S}.event_deliveries SET status = %s, result = %s, detail = %s
+            db.execute(f"""UPDATE {self.client.db.table('event_deliveries')} SET status = %s, result = %s, detail = %s
                              WHERE subscriber = %s AND event_id = %s""",
                          (h.status, h.result, h.detail, name, ev["event_id"]))
             return h
@@ -119,8 +118,8 @@ class SubscriptionRunner:
     def replay(self, subscriber: str, from_event_id: int = 0) -> int:
         """구독자의 처리 기록을 지워 다시 처리하게 한다. 이미 실행한 Action 은 멱등 키로 재생된다."""
         self.client.actions.ensure_tables()
-        cur = self.client.conn.execute(
-            f"DELETE FROM {S}.event_deliveries WHERE subscriber = %s AND event_id >= %s", (subscriber, from_event_id))
+        cur = self.client.db.execute(
+            f"DELETE FROM {self.client.db.table('event_deliveries')} WHERE subscriber = %s AND event_id >= %s", (subscriber, from_event_id))
         return cur.rowcount
 
 

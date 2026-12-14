@@ -19,7 +19,7 @@ LIBRARY = ROOT / "examples" / "library" / "ontology.yaml"
 MODULES = {
     "actions": [], "agent": [], "audit": [], "cli": [], "codegen": [], "db": [], "describe": [],
     "functions": [], "loader": [], "metamodel": [], "objects": [], "outbox": [], "policy": [],
-    "query": [], "registry": [], "schema": [], "states": [], "subscriptions": [], "validator": [],
+    "query": [], "registry": [], "schema": [], "sqlbuild": [], "states": [], "subscriptions": [], "validator": [],
     "auth": ["jwt"], "api": ["fastapi", "jwt"], "sdk": ["httpx"], "llm": ["httpx"],
     "mcp_server": ["mcp", "jwt"], "semantic": ["rdflib"], "reasoning": ["rdflib", "owlrl"],
 }
@@ -45,8 +45,10 @@ def test_library_example_is_valid():
     onto = load(LIBRARY)
     report = validate(onto)
     assert report.ok, [str(i) for i in report.errors]
-    assert set(onto.object_types) == {"Member", "Book", "Loan"}
-    assert set(onto.actions) == {"lend_book", "return_book"}
+    assert set(onto.object_types) == {"Member", "Book", "Loan", "Tag", "Notice"}
+    assert set(onto.actions) == {"lend_book", "return_book", "shelve_book", "discard_book", "extend_loan",
+                                 "change_loan_limit", "record_notice"}
+    assert not report.warnings, [str(i) for i in report.warnings]
 
 
 def test_link_paths_resolve():
@@ -79,3 +81,31 @@ def test_json_schema_is_current(capsys):
     generated = json.loads(capsys.readouterr().out)
     saved = json.loads((ROOT / "schema" / "minionto.schema.json").read_text(encoding="utf-8"))
     assert generated == saved
+
+
+def test_engine_imports_without_a_database_driver():
+    """psycopg 는 PostgreSQL 에 연결할 때만 필요하다 — 없어도 정의 검증과 SQL 생성은 된다"""
+    import subprocess
+    import sys
+    code = f"""
+import sys
+sys.modules["psycopg"] = None                      # import psycopg → ImportError
+import minionto
+from minionto import OntologyClient, actions, audit, db, outbox, policy, registry, subscriptions
+from minionto.backends import BackendError, connect
+c = OntologyClient.open({str(LIBRARY)!r}, "postgresql://localhost/none", today="2027-01-18")
+assert '"status" = ' in c.objects("Book").where(status="대출가능").sql()
+try:
+    c.objects("Book").all()
+except BackendError as e:
+    assert "minionto[postgres]" in str(e), e
+else:
+    raise AssertionError("psycopg 없이 연결됨")
+try:
+    connect("mysql://localhost/x")
+except BackendError as e:
+    assert "mysql" in str(e)
+print("ok")
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8")
+    assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr

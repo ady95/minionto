@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "minionto"
 dynamic = ["version"]
-description = "YAML 로 선언한 운영형 온톨로지(Object·Link·Function·Action)를 PostgreSQL 위에서 실행하는 교육·연구용 경량 엔진"
+description = "YAML 로 선언한 운영형 온톨로지(Object·Link·Function·Action)를 SQLite·PostgreSQL 위에서 실행하는 교육·연구용 경량 엔진"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["ontology", "operational-ontology", "postgresql", "mcp", "agent"]
+keywords = ["ontology", "operational-ontology", "sqlite", "postgresql", "mcp", "agent"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -21,14 +21,16 @@ classifiers = [
     "Topic :: Database",
 ]
 # 핵심: 정의 검증, 조회(Object·Link), Function, Action, 상태 머신, 정책, 아웃박스, 감사, 구독, Registry
+# DB 는 SQLite(표준 라이브러리)로 바로 쓸 수 있다
 dependencies = [
     "pydantic>=2.7",
     "pyyaml>=6",
-    "psycopg[binary]>=3.2",
     "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]
+# PostgreSQL 에 연결할 때
+postgres = ["psycopg[binary]>=3.2"]
 # REST API 서버 (minionto serve) 와 JWT 인증 (minionto token)
 api = ["fastapi>=0.115", "uvicorn>=0.30", "pyjwt>=2.8"]
 # 원격 클라이언트 (minionto.sdk), URL 에서 SDK 생성, 아웃박스 발송 작업자의 HTTP 호출
@@ -39,7 +41,7 @@ llm = ["httpx>=0.27"]
 mcp = ["mcp>=2.3", "uvicorn>=0.30", "pyjwt>=2.8"]
 # OWL 매핑·RDF 내보내기·OWL-RL 추론 (minionto mapping, minionto reason)
 semantic = ["rdflib>=7.1", "owlrl>=7.1"]
-all = ["minionto[api,sdk,llm,mcp,semantic]"]
+all = ["minionto[postgres,api,sdk,llm,mcp,semantic]"]
 
 [project.scripts]
 minionto = "minionto.cli:main"

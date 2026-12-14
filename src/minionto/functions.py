@@ -61,7 +61,7 @@ class FunctionContext:
 
     def sql(self, query: str, params: tuple | dict | None = None) -> list[dict]:
         """온톨로지로 표현하지 못하는 계산을 위한 탈출구 (예: 링크 속성 — v0.1 제약)"""
-        return self.client.conn.execute(query, params).fetchall()
+        return self.client.db.execute(query, params).fetchall()
 
 
 class FunctionEngine:

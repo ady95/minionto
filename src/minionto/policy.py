@@ -139,13 +139,12 @@ class PolicyEngine:
     # ------------------------------------------------------------------ 판단 기록
     def log(self, actor: dict, decision: str, kind: str, object_type: str | None = None,
             target_pk: str | None = None, *, policy: str | None = None, detail: dict | None = None) -> None:
-        from .actions import ENGINE_SCHEMA, _json
         self.client.actions.ensure_tables()
-        self.client.conn.execute(
-            f"""INSERT INTO {ENGINE_SCHEMA}.policy_decisions
+        self.client.db.execute(
+            f"""INSERT INTO {self.client.db.table('policy_decisions')}
                 (actor, decision, kind, object_type, target_pk, policy, detail)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-            (_json(actor), decision, kind, object_type, target_pk, policy, _json(detail or {})))
+            (self.client.db.json(actor), decision, kind, object_type, target_pk, policy, self.client.db.json(detail or {})))
 
     def log_read(self, actor: dict, object_type: str, rows: int, restricted: list[str], how: str) -> None:
         if actor.get("type") not in self.security.audit_reads:
@@ -155,9 +154,8 @@ class PolicyEngine:
                          "row_policies": [n for n, _ in self.row_rules(object_type, actor)]})
 
     def decisions(self, limit: int = 50) -> list[dict]:
-        from .actions import ENGINE_SCHEMA
         self.client.actions.ensure_tables()
-        return self.client.conn.execute(
-            f"""SELECT created_at, actor->>'id' AS actor_id, actor->>'type' AS actor_type, decision, kind,
+        return self.client.db.execute(
+            f"""SELECT created_at, {self.client.db.json_text('actor', 'id')} AS actor_id, {self.client.db.json_text('actor', 'type')} AS actor_type, decision, kind,
                        object_type, target_pk, policy, detail
-                FROM {ENGINE_SCHEMA}.policy_decisions ORDER BY decision_id DESC LIMIT %s""", (limit,)).fetchall()
+                FROM {self.client.db.table('policy_decisions')} ORDER BY decision_id DESC LIMIT %s""", (limit,)).fetchall()

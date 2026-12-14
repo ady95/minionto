@@ -484,7 +484,7 @@ def cmd_agent(args) -> int:
         actor = _actor(args.actor)
         if actor.get("type") != "human":
             raise SystemExit("확인은 사람(human)만 할 수 있습니다")
-        row = c.conn.execute("SELECT actor FROM minionto.agent_sessions WHERE session_key = %s",
+        row = c.db.execute(f"SELECT actor FROM {c.db.table('agent_sessions')} WHERE session_key = %s",
                              (args.session,)).fetchone()
         if row is None:
             raise SystemExit(f"세션 '{args.session}' 이 없습니다")

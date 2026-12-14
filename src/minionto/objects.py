@@ -19,10 +19,9 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-import psycopg
-from psycopg import sql
-from psycopg.rows import dict_row
 
+from . import sqlbuild as sql
+from .backends import Backend, connect
 from .loader import load
 from .metamodel import Condition, LinkQuantifier, Ontology
 from .query import Bindings, Compiler, QueryError, Scope, coerce
@@ -45,7 +44,7 @@ class OntologyClient:
         self._url = url                         # 생략하면 연결할 때 .env 에서 읽는다
         self.today = date.fromisoformat(today) if isinstance(today, str) else today
         self.actor = actor or {}
-        self._conn: psycopg.Connection | None = None
+        self._db: Backend | None = None
         self.query_log: list[str] = []          # 실행한 SQL (교육·디버깅용)
 
     @classmethod
@@ -54,16 +53,33 @@ class OntologyClient:
 
     # ------------------------------------------------------------------ 연결
     @property
-    def conn(self) -> psycopg.Connection:
-        if self._conn is None or self._conn.closed:
+    def db(self) -> Backend:
+        """DB 백엔드 — 엔진 모듈은 이것으로 실행한다 (execute · transaction · table)"""
+        if self._db is None or self._db.closed:
             from .db import database_url
-            self._conn = psycopg.connect(database_url(self.onto, self._url), autocommit=True,
-                                         row_factory=dict_row, connect_timeout=5)
-        return self._conn
+            self._db = connect(database_url(self.onto, self._url))
+        return self._db
+
+    @property
+    def dialect(self) -> sql.Dialect:
+        """SQL 표기 규칙. 연결하기 전에는 접속 URL 로 정하고, 접속 정보가 없으면 PostgreSQL 표기를 쓴다"""
+        if self._db is not None:
+            return self._db.sql_dialect
+        from .backends import dialect_for
+        from .db import database_url
+        try:
+            return dialect_for(database_url(self.onto, self._url))
+        except RuntimeError:                             # 접속 정보가 없다
+            return sql.POSTGRES
+
+    @property
+    def conn(self) -> Any:
+        """드라이버의 원래 연결 (PostgreSQL 이면 psycopg 연결)"""
+        return self.db.raw
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
+        if self._db is not None:
+            self._db.close()
 
     def __enter__(self) -> OntologyClient:
         return self
@@ -72,8 +88,8 @@ class OntologyClient:
         self.close()
 
     def fetch(self, query: sql.Composable) -> list[dict]:
-        self.query_log.append(query.as_string(self.conn))
-        return self.conn.execute(query).fetchall()
+        self.query_log.append(self.db.as_string(query))
+        return self.db.execute(query).fetchall()
 
     # ------------------------------------------------------------------ Function · Action
     @property
@@ -128,9 +144,9 @@ class OntologyClient:
             ot = self.onto.object_types[prof.object_type]
             col = {a: ot.properties[a].column or a for a in prof.attributes}
             pk = ot.properties[ot.source.primary_key].column or ot.source.primary_key
-            row = self.conn.execute(sql.SQL("SELECT {} FROM {} WHERE {}::text = %s").format(
+            row = self.db.execute(sql.SQL("SELECT {} FROM {} WHERE {} = %s").format(
                 sql.SQL(", ").join(sql.Identifier(c) for c in col.values()), sql.Identifier(ot.source.table),
-                sql.Identifier(pk)), (str(actor.get("id")),)).fetchone()
+                self.dialect.cast_text(sql.Identifier(pk))), (str(actor.get("id")),)).fetchone()
         for a in prof.attributes:                          # 객체가 없으면 None — 그 값을 쓰는 조건은 거짓이 된다
             view[a] = row[ot.properties[a].column or a] if row else None
         return view
@@ -238,9 +254,11 @@ class ObjectSet:
     # ------------------------------------------------------------------ SQL 생성
     def _compile(self, select: list[tuple[str, str]] | None = None, group: list[str] | None = None,
                  aggregates: list[tuple[str, str, str | None]] | None = None,
-                 paged: bool = True) -> sql.Composable:
-        """select: (경로, 별칭) · group: 그룹 경로 · aggregates: (별칭, 함수, 경로)"""
-        comp = Compiler(self.client.schema, self.client.bindings(self.params, self.actor))
+                 paged: bool = True, types: dict | None = None) -> sql.Composable:
+        """select: (경로, 별칭) · group: 그룹 경로 · aggregates: (별칭, 함수, 경로)
+        types 를 주면 결과 컬럼의 {별칭: (속성 타입, 집계 함수)} 를 채운다 (읽은 값을 변환할 때 쓴다)"""
+        types = {} if types is None else types
+        comp = Compiler(self.client.schema, self.client.bindings(self.params, self.actor), self.client.dialect)
         scope = comp.scope(self.object_type)
         ot = self.client.onto.object_types[self.object_type]
 
@@ -265,15 +283,18 @@ class ObjectSet:
         if select is None and group is None:
             select = [(p, p) for p in ot.properties if p not in hidden]
         for path, alias in select or []:
-            col, _ = scope.column(path)
+            col, prop = scope.column(path)
+            types[alias] = (prop.type, None)
             cols.append(sql.SQL("{} AS {}").format(col, sql.Identifier(alias)))
         group_cols = []
         for path in group or []:
-            col, _ = scope.column(path)
+            col, prop = scope.column(path)
+            types[path] = (prop.type, None)
             group_cols.append(col)
             cols.append(sql.SQL("{} AS {}").format(col, sql.Identifier(path)))
         for alias, fn, path in aggregates or []:
             arg = sql.SQL("*") if path is None else scope.column(path)[0]
+            types[alias] = (scope.column(path)[1].type if path else "integer", fn)
             cols.append(sql.SQL("{}({}) AS {}").format(sql.SQL(fn.upper()), arg, sql.Identifier(alias)))
 
         where = [comp.condition(c, scope) for c in conditions]
@@ -281,8 +302,7 @@ class ObjectSet:
         for path, desc in self.order:
             col, prop = scope.column(path)
             if prop.type == "enum":   # enum 은 가나다순이 아니라 정의한 값 순서로 (낮음 < 보통 < 높음)
-                col = sql.SQL("array_position(ARRAY[{}]::text[], {}::text)").format(
-                    sql.SQL(", ").join(sql.Literal(v) for v in prop.values), col)
+                col = self.client.dialect.enum_order(col, prop.values)
             order.append(col + sql.SQL(" DESC NULLS LAST" if desc else " ASC"))
         if select is not None and group is None and not aggregates:
             pk_col, _ = scope.column(ot.source.primary_key)   # 결과 순서를 항상 고정
@@ -297,18 +317,29 @@ class ObjectSet:
             parts.append(sql.SQL("GROUP BY ") + sql.SQL(", ").join(group_cols))
         if order:
             parts.append(sql.SQL("ORDER BY ") + sql.SQL(", ").join(order))
-        if paged and self._limit is not None:
-            parts.append(sql.SQL("LIMIT {}").format(sql.Literal(self._limit)))
-        if paged and self._offset:
-            parts.append(sql.SQL("OFFSET {}").format(sql.Literal(self._offset)))
+        if paged:
+            parts += self.client.dialect.limit_offset(self._limit, self._offset)
         return sql.SQL("\n").join(parts)
 
     def sql(self) -> str:
-        return self._compile().as_string()
+        return self._compile().as_string(self.client.dialect)
 
     # ------------------------------------------------------------------ 실행
+    def _fetch(self, **kw: Any) -> list[dict]:
+        types: dict[str, tuple[str, str | None]] = {}
+        rows = self.client.fetch(self._compile(types=types, **kw))
+        db = self.client.db
+        if db.converts_values:                           # 날짜·금액·boolean 타입이 없는 DB: 속성 타입에 맞게 바꾼다
+            for r in rows:
+                for alias, (ptype, fn) in types.items():
+                    if fn in (None, "min", "max"):
+                        r[alias] = db.to_python(ptype, r[alias])
+                    elif fn in ("sum", "avg") and ptype == "decimal":
+                        r[alias] = db.to_python("decimal", r[alias])
+        return rows
+
     def all(self) -> list[OntoObject]:
-        rows = self.client.fetch(self._compile())
+        rows = self._fetch()
         hidden = frozenset(self.client.policy.hidden(self.object_type, self.viewer)) if self.viewer else frozenset()
         self._audit(len(rows), hidden, "all")
         return [OntoObject(self.client, self.object_type, r, restricted=hidden, viewer=self.viewer) for r in rows]
@@ -332,23 +363,20 @@ class ObjectSet:
 
     def count(self) -> int:
         """집합의 객체 수 (limit 는 무시)"""
-        q = self._copy(order=())._compile(aggregates=[("n", "count", None)], group=[], paged=False)
-        return self.client.fetch(q)[0]["n"]
+        return self._copy(order=())._fetch(aggregates=[("n", "count", None)], group=[], paged=False)[0]["n"]
 
     def exists(self) -> bool:
         return self.first() is not None
 
     def rows(self, *paths: str) -> list[dict]:
         """표 형태 조회. 링크를 거친 속성도 가능: rows("period", "customer.company_name")"""
-        rows = self.client.fetch(self._compile(select=[(p, p) for p in paths]))
+        rows = self._fetch(select=[(p, p) for p in paths])
         self._audit(len(rows), (), "rows")
         return rows
 
     def count_by(self, *paths: str) -> list[dict]:
         """그룹별 개수. 예: count_by("member.name")"""
-        q = self._copy(order=())._compile(group=list(paths), aggregates=[("count", "count", None)],
-                                          paged=False)
-        rows = self.client.fetch(q)
+        rows = self._copy(order=())._fetch(group=list(paths), aggregates=[("count", "count", None)], paged=False)
         self._audit(len(rows), (), "count_by")
         return sorted(rows, key=lambda r: (-r["count"], *(str(r[p]) for p in paths)))
 
@@ -360,7 +388,7 @@ class ObjectSet:
             if fn not in AGGREGATES:
                 raise QueryError(f"집계 함수는 {', '.join(sorted(AGGREGATES))} 중 하나입니다")
             aggs.append((alias, fn, path))
-        return self.client.fetch(self._copy(order=())._compile(aggregates=aggs, group=[], paged=False))[0]
+        return self._copy(order=())._fetch(aggregates=aggs, group=[], paged=False)[0]
 
 
 def reverse_end(schema: Schema, end: LinkEnd) -> LinkEnd:

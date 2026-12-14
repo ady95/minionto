@@ -1,19 +1,50 @@
 # yaml-language-server: $schema=../../schema/minionto.schema.json
 #
-# 도서관 대출 온톨로지 — MiniOnto 의 가장 작은 예제
-# - 테이블: schema.sql (members, books, loans)
-# - 객체 3개 · 링크 2개 · Function 1개 · Action 2개 · 상태 머신 1개
+# 도서관 대출 온톨로지 — MiniOnto 의 기준 예제
+# - 테이블: schema.sql (members, books, loans, tags, book_tags, notices)
+# - 엔진의 기능을 한 번씩 쓰도록 만들었다: 상태 머신, 승인, 권한 정책, 구독, 발송 결과 기록
 
 ontology:
   name: library
-  version: 0.1.0
+  version: 0.2.0
   display_name: 도서관 대출 온톨로지
-  description: 회원·도서·대출을 객체로 정의하고, 대출과 반납을 Action 으로 실행한다.
+  description: 회원·도서·대출을 객체로 정의하고, 대출·반납·서가 정리를 Action 으로 실행한다.
 
 datasource:
   url_env: LIBRARY_DATABASE_URL
 
-roles: [사서, AI비서]
+roles: [사서, 회원, AI비서, 시스템]
+
+# 누가 어떤 객체·속성을 볼 수 있는가. 볼 수 없는 객체에는 Action 도 실행할 수 없다.
+security:
+  row_policies:
+    own_records:
+      description: 회원은 본인과 본인의 대출만 본다
+      roles: [회원]
+      rules:
+        Member: { field: member_id, op: eq, value: $actor.id }
+        Loan:   { field: member_id, op: eq, value: $actor.id }
+  property_policies:
+    contact_info:
+      description: AI 에이전트는 회원의 연락처를 보지 않는다
+      actor_types: [agent]
+      hidden:
+        Member: [phone]
+  audit_reads: [agent]
+
+# 이벤트가 오면 시스템 실행자로 Action 을 실행한다. 실행 전에 check() 로 판단한다.
+subscriptions:
+  auto_shelve:
+    description: 반납된 도서는 수리가 필요 없으면 바로 서가에 꽂는다
+    event: book_returned
+    target: $event.target
+    action: shelve_book
+
+interfaces:
+  Trackable:
+    display_name: 상태 추적 대상
+    properties:
+      status: { type: enum }
 
 object_types:
   Member:
@@ -23,23 +54,34 @@ object_types:
     properties:
       member_id: { type: string, required: true }
       name:      { type: string, required: true }
+      phone:     { type: string }
+      grade:     { type: enum, values: [일반, 우수, 명예], required: true }
       max_loans: { type: integer, required: true, display_name: 최대 대출 권수 }
+      joined_at: { type: date, required: true }
 
   Book:
     display_name: 도서
     source: { table: books, primary_key: book_id }
     title_property: title
+    implements: [Trackable]
     properties:
-      book_id: { type: string, required: true }
-      title:   { type: string, required: true }
-      status:  { type: enum, values: [대출가능, 대출중], required: true }
+      book_id:      { type: string, required: true }
+      title:        { type: string, required: true }
+      category:     { type: enum, values: [기술, 인문, 과학], required: true }
+      status:       { type: enum, values: [대출가능, 대출중, 정리중, 폐기], required: true }
+      rare:         { type: boolean, required: true, display_name: 희귀본 }
+      needs_repair: { type: boolean, display_name: 수리 필요 }
+      price:        { type: decimal, required: true }
     # 여기 없는 상태 전이는 엔진이 막는다
     state_machine:
       property: status
       initial: [대출가능]
+      terminal: [폐기]
       transitions:
-        lend_book:   { from: 대출가능, to: 대출중 }
-        return_book: { from: 대출중,   to: 대출가능 }
+        lend_book:    { from: 대출가능, to: 대출중 }
+        return_book:  { from: 대출중, to: 정리중 }
+        shelve_book:  { from: 정리중, to: 대출가능 }
+        discard_book: { from: [대출가능, 정리중], to: 폐기 }
 
   Loan:
     display_name: 대출
@@ -50,7 +92,32 @@ object_types:
       member_id:   { type: string, required: true }
       book_id:     { type: string, required: true }
       loaned_at:   { type: date, required: true }
+      due_date:    { type: date }
       returned_at: { type: date }
+      created_at:  { type: datetime, required: true }
+
+  Tag:
+    display_name: 주제어
+    source: { table: tags, primary_key: tag_id }
+    title_property: name
+    properties:
+      tag_id: { type: string, required: true }
+      name:   { type: string, required: true }
+
+  Notice:
+    display_name: 알림 발송 결과
+    description: 아웃박스 이벤트를 외부로 보낸 결과. 발송 작업자가 Action 으로 기록한다.
+    source: { table: notices, primary_key: notice_id, id_strategy: prefixed_sequence, id_prefix: N }
+    title_property: event_type
+    event_property: event_id
+    properties:
+      notice_id:  { type: string, required: true }
+      event_id:   { type: integer, required: true }
+      event_type: { type: string, required: true }
+      book_id:    { type: string, required: true }
+      channel:    { type: enum, values: [문자, 메일], required: true }
+      attempts:   { type: integer, required: true }
+      sent_at:    { type: datetime, required: true }
 
 link_types:
   member_loans:
@@ -59,6 +126,16 @@ link_types:
   book_loans:
     { from: Book, to: Loan, cardinality: one_to_many,
       from_key: book_id, to_key: book_id, forward_name: loans, reverse_name: book }
+  book_notices:
+    { from: Book, to: Notice, cardinality: one_to_many,
+      from_key: book_id, to_key: book_id, forward_name: notices, reverse_name: book }
+  book_tags:
+    from: Book
+    to: Tag
+    cardinality: many_to_many
+    through: { table: book_tags, from_column: book_id, to_column: tag_id }
+    forward_name: tags
+    reverse_name: books
 
 functions:
   can_borrow:
@@ -68,35 +145,156 @@ functions:
     returns: { type: boolean }
     implementation: functions:can_borrow
 
+  member_summary:
+    description: 회원의 대출 현황 (대출 중 권수, 연체 권수, 남은 한도)
+    inputs:
+      member: { type: object, object_type: Member }
+    returns:
+      type: struct
+      fields:
+        open:      { type: integer }
+        overdue:   { type: integer }
+        remaining: { type: integer }
+    implementation: functions:member_summary
+
+  open_loans:
+    description: 회원이 아직 반납하지 않은 대출 목록
+    inputs:
+      member: { type: object, object_type: Member }
+    returns: { type: list, items: object, object_type: Loan }
+    implementation: functions:open_loans
+
 actions:
   lend_book:
     display_name: 도서 대출
     target: Book
     parameters:
-      member: { type: object, object_type: Member }
+      member:   { type: object, object_type: Member }
+      due_date: { type: date, required: false, description: 반납 예정일 }
     preconditions:
+      - message: 수리가 필요한 도서는 빌려줄 수 없습니다.
+        check: { field: needs_repair, op: ne, value: true }
       - message: 회원의 대출 권수가 한도에 찼습니다.
         check: { function: can_borrow, args: { member: $params.member } }
     permission:
       roles: [사서, AI비서]
       actor_types: [human, agent]
+    approval:
+      required_if:
+        all:
+          - { field: rare, op: eq, value: true }
+          - { field: $actor.type, op: eq, value: agent }
+      approver_roles: [사서]
+      reason: 희귀본을 AI 가 대출 처리할 때는 사서의 승인을 받는다.
+      expires_in: 24h
     edits:
       - update: target
         set: { status: 대출중 }
       - create: Loan
-        values: { member_id: $params.member, book_id: $target.book_id, loaned_at: $today }
+        values:
+          member_id:  $params.member
+          book_id:    $target.book_id
+          loaned_at:  $today
+          due_date:   $params.due_date
+          created_at: $now
     emits: [book_lent]
 
   return_book:
     display_name: 도서 반납
     target: Book
+    parameters:
+      damaged: { type: boolean, required: false, description: 파손되어 수리가 필요한가 }
     permission:
       roles: [사서]
       actor_types: [human]
     edits:
       - update: target
-        set: { status: 대출가능 }
+        set: { status: 정리중, needs_repair: $params.damaged }
       - update_linked: loans
         where: { field: returned_at, op: is_null }
         set: { returned_at: $today }
     emits: [book_returned]
+
+  shelve_book:
+    display_name: 서가 정리
+    target: Book
+    preconditions:
+      - message: 수리가 끝나지 않은 도서는 서가에 꽂을 수 없습니다.
+        check: { field: needs_repair, op: ne, value: true }
+    permission:
+      roles: [사서, 시스템]
+      actor_types: [human, system]
+    edits:
+      - update: target
+        set: { status: 대출가능 }
+
+  discard_book:
+    display_name: 도서 폐기
+    target: Book
+    parameters:
+      reason: { type: string }
+    preconditions:
+      - message: 희귀본은 폐기할 수 없습니다.
+        check: { field: rare, op: eq, value: false }
+    permission:
+      roles: [사서]
+      actor_types: [human]
+    edits:
+      - update: target
+        set: { status: 폐기 }
+    emits: [book_discarded]
+
+  extend_loan:
+    display_name: 대출 연장
+    description: 반납 예정일을 늦춘다. 회원은 행 정책에 따라 본인의 대출만 연장할 수 있다.
+    target: Loan
+    parameters:
+      due_date: { type: date }
+    preconditions:
+      - message: 이미 반납한 대출은 연장할 수 없습니다.
+        check: { field: returned_at, op: is_null }
+      - message: 희귀본 대출은 연장할 수 없습니다.
+        check: { field: book.rare, op: eq, value: false }
+    permission:
+      roles: [사서, 회원]
+      actor_types: [human]
+    edits:
+      - update: target
+        set: { due_date: $params.due_date }
+    emits: [loan_extended]
+
+  change_loan_limit:
+    display_name: 대출 한도 변경
+    target: Member
+    parameters:
+      max_loans: { type: integer }
+    preconditions:
+      - message: 명예 회원의 한도는 바꾸지 않습니다.
+        check: { field: grade, op: ne, value: 명예 }
+    permission:
+      roles: [사서]
+      actor_types: [human]
+    edits:
+      - update: target
+        set: { max_loans: $params.max_loans }
+
+  record_notice:
+    display_name: 알림 발송 결과 기록
+    target: Book
+    parameters:
+      event_id:   { type: integer }
+      event_type: { type: string }
+      channel:    { type: enum, values: [문자, 메일] }
+      attempts:   { type: integer }
+    permission:
+      roles: [시스템]
+      actor_types: [system]
+    edits:
+      - create: Notice
+        values:
+          event_id:   $params.event_id
+          event_type: $params.event_type
+          book_id:    $target.book_id
+          channel:    $params.channel
+          attempts:   $params.attempts
+          sent_at:    $now

@@ -25,39 +25,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import psycopg
 import yaml
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
+from .backends import Backend, connect, wrap
+from .backends.base import REGISTRY_SCHEMA  # noqa: F401 — 예전 import 경로 (minionto.registry.REGISTRY_SCHEMA)
 from .loader import OntologyLoadError, load
 from .metamodel import Ontology, Parameter
 from .validator import validate
-
-REGISTRY_SCHEMA = "minionto_registry"
-DDL = f"""
-CREATE SCHEMA IF NOT EXISTS {REGISTRY_SCHEMA};
-CREATE TABLE IF NOT EXISTS {REGISTRY_SCHEMA}.ontology_versions (
-    name             text        NOT NULL,
-    version          text        NOT NULL,
-    status           text        NOT NULL CHECK (status IN ('draft', 'active', 'retired')),
-    checksum         text        NOT NULL,
-    source_yaml      text        NOT NULL,
-    definition       jsonb       NOT NULL,
-    function_sources jsonb       NOT NULL DEFAULT '{{}}',
-    registered_by    jsonb       NOT NULL,
-    registered_at    timestamptz NOT NULL DEFAULT now(),
-    activated_by     jsonb,
-    activated_at     timestamptz,
-    notes            text,
-    PRIMARY KEY (name, version)
-);
--- 온톨로지마다 활성 버전은 하나뿐
-CREATE UNIQUE INDEX IF NOT EXISTS ontology_versions_one_active
-    ON {REGISTRY_SCHEMA}.ontology_versions (name) WHERE status = 'active';
-"""
-
 
 class RegistryError(Exception):
     def __init__(self, message: str, details: list[str] | None = None):
@@ -326,29 +301,34 @@ class RegisterResult:
 
 # ====================================================================== Registry
 class Registry:
-    def __init__(self, url: str | None = None, *, conn: psycopg.Connection | None = None):
+    def __init__(self, url: str | None = None, *, conn: Any = None):
+        """conn: 이미 열어 둔 연결 (autocommit, 행은 dict). 생략하면 url 또는 환경변수로 연결한다"""
         self._url = url
-        self._conn = conn
+        self._db: Backend | None = wrap(conn) if conn is not None else None
         self._ready = False
 
     @property
-    def conn(self) -> psycopg.Connection:
-        if self._conn is None or self._conn.closed:
+    def db(self) -> Backend:
+        if self._db is None or self._db.closed:
             from .db import load_env
             load_env()
             url = self._url or os.getenv("MINIONTO_REGISTRY_URL") or os.getenv("DATABASE_URL")
             if not url:
                 raise RegistryError("Registry DB 접속 정보가 없습니다 (MINIONTO_REGISTRY_URL 또는 DATABASE_URL)")
-            self._conn = psycopg.connect(url.replace("postgresql+psycopg://", "postgresql://"),
-                                         autocommit=True, row_factory=dict_row, connect_timeout=5)
+            self._db = connect(url)
         if not self._ready:
-            self._conn.execute(DDL)
+            self._db.ensure_registry_tables()
             self._ready = True
-        return self._conn
+        return self._db
+
+    @property
+    def conn(self) -> Any:
+        """드라이버의 원래 연결"""
+        return self.db.raw
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
+        if self._db is not None:
+            self._db.close()
 
     def __enter__(self) -> Registry:
         return self
@@ -358,9 +338,9 @@ class Registry:
 
     # ------------------------------------------------------------------ 조회
     def _row(self, name: str, version: str | None, *, lock: bool = False) -> dict | None:
-        q = f"SELECT * FROM {REGISTRY_SCHEMA}.ontology_versions WHERE name = %s"
+        q = f"SELECT * FROM {self.db.registry_table('ontology_versions')} WHERE name = %s"
         q += " AND version = %s" if version else " AND status = 'active'"
-        return self.conn.execute(q + (" FOR UPDATE" if lock else ""),
+        return self.db.execute(q + (self.db.for_update() if lock else ""),
                                  (name, version) if version else (name,)).fetchone()
 
     @staticmethod
@@ -379,18 +359,18 @@ class Registry:
         return self._version(row)
 
     def active(self) -> dict[str, OntologyVersion]:
-        rows = self.conn.execute(
-            f"SELECT * FROM {REGISTRY_SCHEMA}.ontology_versions WHERE status = 'active' ORDER BY name").fetchall()
+        rows = self.db.execute(
+            f"SELECT * FROM {self.db.registry_table('ontology_versions')} WHERE status = 'active' ORDER BY name").fetchall()
         return {r["name"]: self._version(r) for r in rows}
 
     def history(self, name: str | None = None) -> list[dict]:
-        q = f"""SELECT name, version, status, left(checksum, 12) AS checksum,
-                       registered_by->>'id' AS registered_by, registered_at,
-                       activated_by->>'id' AS activated_by, activated_at, notes
-                FROM {REGISTRY_SCHEMA}.ontology_versions"""
+        q = f"""SELECT name, version, status, substr(checksum, 1, 12) AS checksum,
+                       {self.db.json_text('registered_by', 'id')} AS registered_by, registered_at,
+                       {self.db.json_text('activated_by', 'id')} AS activated_by, activated_at, notes
+                FROM {self.db.registry_table('ontology_versions')}"""
         if name:
-            return self.conn.execute(q + " WHERE name = %s ORDER BY registered_at", (name,)).fetchall()
-        return self.conn.execute(q + " ORDER BY name, registered_at").fetchall()
+            return self.db.execute(q + " WHERE name = %s ORDER BY registered_at", (name,)).fetchall()
+        return self.db.execute(q + " ORDER BY name, registered_at").fetchall()
 
     def diff(self, name: str, old: str, new: str) -> list[Change]:
         return diff(self.get(name, old).onto, self.get(name, new).onto)
@@ -405,7 +385,7 @@ class Registry:
         except OntologyLoadError as e:
             raise RegistryError("정의 문법 오류", e.problems) from None
         name, version = pkg.onto.ontology.name, pkg.onto.ontology.version
-        with self.conn.transaction():
+        with self.db.transaction():
             existing = self._row(name, version, lock=True)
             if existing is not None:
                 if existing["checksum"] != pkg.checksum:
@@ -413,14 +393,14 @@ class Registry:
                                         "등록된 버전은 바꿀 수 없으니 version 을 올리세요")
                 created = False
             else:
-                self.conn.execute(
-                    f"""INSERT INTO {REGISTRY_SCHEMA}.ontology_versions
+                self.db.execute(
+                    f"""INSERT INTO {self.db.registry_table('ontology_versions')}
                         (name, version, status, checksum, source_yaml, definition, function_sources,
                          registered_by, notes)
                         VALUES (%s, %s, 'draft', %s, %s, %s, %s, %s, %s)""",
                     (name, version, pkg.checksum, pkg.source_yaml,
-                     Jsonb(json.loads(json.dumps(yaml.safe_load(pkg.source_yaml), default=str))),
-                     Jsonb(pkg.function_sources), Jsonb(actor), notes))
+                     self.db.json(json.loads(json.dumps(yaml.safe_load(pkg.source_yaml), default=str))),
+                     self.db.json(pkg.function_sources), self.db.json(actor), notes))
                 created = True
             stored = self._version(self._row(name, version))
         base = self._row(name, None)
@@ -443,7 +423,7 @@ class Registry:
         """
         if actor.get("type") != "human":
             raise RegistryError("정의 활성화는 사람만 할 수 있습니다 (AI 가 만든 정의도 사람이 검토 후 반영)")
-        with self.conn.transaction():
+        with self.db.transaction():
             row = self._row(name, version, lock=True)
             if row is None:
                 raise RegistryError(f"'{name}' v{version} 이 등록되어 있지 않습니다")
@@ -466,10 +446,10 @@ class Registry:
                     raise RegistryError("DB 대조 검사 실패 — 정의가 실제 스키마와 맞지 않습니다",
                                         [str(i) for i in report.errors])
             if current:
-                self.conn.execute(f"UPDATE {REGISTRY_SCHEMA}.ontology_versions SET status = 'retired' "
+                self.db.execute(f"UPDATE {self.db.registry_table('ontology_versions')} SET status = 'retired' "
                                   "WHERE name = %s AND version = %s", (name, current["version"]))
-            self.conn.execute(
-                f"""UPDATE {REGISTRY_SCHEMA}.ontology_versions
-                    SET status = 'active', activated_by = %s, activated_at = now()
-                    WHERE name = %s AND version = %s""", (Jsonb(actor), name, version))
+            self.db.execute(
+                f"""UPDATE {self.db.registry_table('ontology_versions')}
+                    SET status = 'active', activated_by = %s, activated_at = {self.db.now_sql(transaction=True)}
+                    WHERE name = %s AND version = %s""", (self.db.json(actor), name, version))
         return changes

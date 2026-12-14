@@ -470,23 +470,14 @@ class SessionStore:
     MCP 서버는 세션 키로 토큰 ID(jti)를 쓴다. 토큰 하나를 업무 하나에 발급하면, 같은 토큰으로 들어온
     요청은 연결이 바뀌어도 같은 읽은 상태·멱등 키·확인 대기를 이어 쓴다.
     """
-    DDL = f"""CREATE SCHEMA IF NOT EXISTS minionto;
-CREATE TABLE IF NOT EXISTS minionto.agent_sessions (
-    session_key text PRIMARY KEY,
-    actor       jsonb NOT NULL,
-    state       jsonb NOT NULL,
-    created_at  timestamptz NOT NULL DEFAULT now(),
-    updated_at  timestamptz NOT NULL DEFAULT now()
-)"""
-
     def __init__(self, client: OntologyClient):
         self.client = client
-        for stmt in self.DDL.split(";"):
-            client.conn.execute(stmt)
+        client.db.ensure_session_tables()
+        self._t = client.db.table("agent_sessions")
 
     def open(self, key: str, actor: dict, **kw: Any) -> AgentSession:
         """키의 세션을 불러온다 (없으면 새로). 실행자가 다르면 거부 — 남의 세션을 이어 쓰지 못하게"""
-        row = self.client.conn.execute("SELECT actor, state FROM minionto.agent_sessions WHERE session_key = %s",
+        row = self.client.db.execute(f"SELECT actor, state FROM {self._t} WHERE session_key = %s",
                                        (key,)).fetchone()
         s = AgentSession(self.client, actor, task_id=key, **kw)
         if row is None:
@@ -497,17 +488,17 @@ CREATE TABLE IF NOT EXISTS minionto.agent_sessions (
 
     def save(self, key: str, s: AgentSession) -> None:
         actor = {k: v for k, v in s.actor.items() if k in ("id", "role", "type")}
-        self.client.conn.execute(
-            """INSERT INTO minionto.agent_sessions (session_key, actor, state) VALUES (%s, %s, %s)
-               ON CONFLICT (session_key) DO UPDATE SET state = EXCLUDED.state, updated_at = now()""",
+        self.client.db.execute(
+            f"""INSERT INTO {self._t} (session_key, actor, state) VALUES (%s, %s, %s)
+               ON CONFLICT (session_key) DO UPDATE SET state = EXCLUDED.state, updated_at = {self.client.db.now_sql(transaction=True)}""",
             (key, json.dumps(actor, ensure_ascii=False), json.dumps(s.export_state(), ensure_ascii=False,
                                                                      default=str)))
 
     def pending(self) -> list[dict]:
         """사람의 확인을 기다리는 실행 (모든 세션)"""
-        rows = self.client.conn.execute(
-            "SELECT session_key, actor, state FROM minionto.agent_sessions "
-            "WHERE state->'pending' <> '{}'::jsonb ORDER BY updated_at").fetchall()
+        rows = self.client.db.execute(
+            f"SELECT session_key, actor, state FROM {self._t} "
+            f"WHERE {self.client.db.json_object_not_empty('state', 'pending')} ORDER BY updated_at").fetchall()
         return [{"session": r["session_key"], "actor": r["actor"]["id"], "token": t, **req}
                 for r in rows for t, req in r["state"]["pending"].items()]
 

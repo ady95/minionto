@@ -19,8 +19,8 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from psycopg import sql
 
+from . import sqlbuild as sql
 from .metamodel import Condition, Property
 from .schema import LinkEnd, Schema
 
@@ -132,8 +132,9 @@ class Scope:
 # ---------------------------------------------------------------------------
 
 class Compiler:
-    def __init__(self, schema: Schema, bindings: Bindings | None = None):
+    def __init__(self, schema: Schema, bindings: Bindings | None = None, dialect: sql.Dialect | None = None):
         self.schema = schema
+        self.dialect = dialect or sql.POSTGRES      # DB 마다 표기가 다른 식(NULL 을 값으로 치는 비교 등)을 맡긴다
         self.b = bindings or Bindings()
         self._n = -1
 
@@ -237,7 +238,7 @@ class Compiler:
             return expr if c.op == "in" else sql.SQL("NOT COALESCE({}, FALSE)").format(expr)
         right = self.value(c.value, scope, prop, where)
         if c.op == "ne":
-            return sql.SQL("{} IS DISTINCT FROM {}").format(left, right)   # NULL 도 '다르다'
+            return self.dialect.distinct_from(left, right)                 # NULL 도 '다르다'
         return sql.SQL("{} {} {}").format(left, sql.SQL(_OPS[c.op]), right)
 
     def operand(self, path: str, scope: Scope) -> tuple[sql.Composable, Property | None]:
