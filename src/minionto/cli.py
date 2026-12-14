@@ -29,6 +29,7 @@
   python -m minionto mcp examples/library/ontology.yaml --http --port 8765              (Streamable HTTP)
   python -m minionto agent pending examples/library/ontology.yaml
   python -m minionto agent confirm examples/library/ontology.yaml <세션> <확인토큰> --actor U001,사서,human
+  python -m minionto claude init examples/library/ontology.yaml [--confirm elicit] [--dry-run]
   python -m minionto mapping check|export|draft <매핑 파일.yaml> [-o 파일] [--db]
   python -m minionto reason infer <매핑 파일.yaml> [-v]
 """
@@ -55,7 +56,31 @@ def _load_or_exit(path: str) -> Ontology:
         sys.exit(1)
 
 
+def _json_out(data) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
+
+
+def _validate_json(args) -> int:
+    """validate --json: {ok, name, version, db_checked, issues: [{level, path, message}]}"""
+    try:
+        onto = load(args.file)
+    except OntologyLoadError as e:
+        _json_out({"ok": False, "stage": "syntax", "db_checked": False,
+                   "issues": [{"level": "error", "path": "", "message": str(e)}]})
+        return 1
+    report = validate(onto, base_dir=Path(args.file).resolve().parent)
+    db = bool(args.db or args.db_url)
+    if db:
+        from .db import check_database, database_url
+        check_database(onto, database_url(onto, args.db_url), report)
+    _json_out({"ok": report.ok, "name": onto.ontology.name, "version": onto.ontology.version, "db_checked": db,
+               "issues": [{"level": i.level, "path": i.path, "message": i.message} for i in report.issues]})
+    return 0 if report.ok else 1
+
+
 def cmd_validate(args) -> int:
+    if args.json:
+        return _validate_json(args)
     onto = _load_or_exit(args.file)
     print(f"[1/3] 문법 검사 OK  — {onto.ontology.name} v{onto.ontology.version}")
     report = validate(onto, base_dir=Path(args.file).resolve().parent)
@@ -84,6 +109,25 @@ def cmd_describe(args) -> int:
         counts = count_rows(onto, database_url(onto, args.db_url))
 
     info = onto.ontology
+    if args.json:
+        _json_out({
+            "name": info.name, "display_name": info.display_name, "version": info.version,
+            "object_types": {n: {"display_name": ot.display_name, "table": ot.source.table,
+                                 "key": ot.source.primary_key,
+                                 "properties": {k: p.type for k, p in ot.properties.items()},
+                                 "links": {e.name: {"target": e.target, "many": e.many}
+                                           for e in schema.links[n].values()},
+                                 "actions": [a for a, act in onto.actions.items() if act.target == n],
+                                 **({"rows": counts[n]} if n in counts else {})}
+                             for n, ot in onto.object_types.items()},
+            "functions": {n: {"inputs": {k: v.object_type or v.type for k, v in fn.inputs.items()},
+                              "returns": fn.returns.object_type or fn.returns.type}
+                          for n, fn in onto.functions.items()},
+            "actions": {n: {"display_name": a.display_name, "target": a.target,
+                            "parameters": {k: p.type for k, p in a.parameters.items()},
+                            "roles": list(a.permission.roles), "approval": a.approval is not None}
+                        for n, a in onto.actions.items()}})
+        return 0
     print(f"# {info.display_name or info.name}  (v{info.version})")
     print(f"Object Type {len(onto.object_types)} · Link Type {len(onto.link_types)} · "
           f"Function {len(onto.functions)} · Action {len(onto.actions)} · Interface {len(onto.interfaces)}")
@@ -156,10 +200,16 @@ def cmd_query(args) -> int:
             rows = [o.properties for o in q.all()]
         total = q.count()
     except QueryError as e:
-        print(f"질의 오류: {e}")
+        if args.json:
+            _json_out({"ok": False, "error": str(e)})
+        else:
+            print(f"질의 오류: {e}")
         return 1
     finally:
         client.close()
+    if args.json:
+        _json_out({"ok": True, "object_type": q.object_type, "total": total, "rows": rows})
+        return 0
     print(f"# {q.object_type}  — 전체 {total:,}건" + (f", 표시 {len(rows)}건" if not args.count_by else ""))
     if rows:
         keys = list(rows[0])
@@ -212,6 +262,9 @@ def cmd_run(args) -> int:
                                       params=_kv(args.arg), dry_run=not args.commit,
                                       expect=_kv(args.expect) or None,
                                       idempotency_key=args.idempotency_key, retries=args.retries)
+    if args.json:
+        _json_out(result.to_dict())
+        return 0 if result.status in ("completed", "approval_required") else 1
     print(result)
     if result.replayed:
         print("(멱등 키: 실행하지 않고 처음 결과를 돌려줌)")
@@ -313,6 +366,9 @@ def cmd_approvals(args) -> int:
             print(f"기한이 지나 만료한 승인 요청: {len(closed)}건")
             return 0
         rows = client.actions.pending_approvals()
+    if args.json:
+        _json_out(rows)
+        return 0
     if not rows:
         print("(대기 중인 승인 요청 없음)")
     for r in rows:
@@ -459,12 +515,14 @@ def cmd_mcp(args) -> int:
         import uvicorn
 
         from .mcp_server import MiniOntoMCP
-        app = MiniOntoMCP(args.file, today=args.today, confirm=args.confirm).http_app(host=args.host)
+        app = MiniOntoMCP(args.file, today=args.today, confirm=args.confirm, style=args.style,
+                          max_calls=args.max_calls).http_app(host=args.host)
         print(f"MCP 서버 (Streamable HTTP): http://{args.host}:{args.port}/mcp", file=sys.stderr)
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     else:
         from .mcp_server import stdio_main
-        stdio_main(args.file, today=args.today, confirm=args.confirm)     # stdout 은 MCP 메시지 전용
+        stdio_main(args.file, today=args.today, confirm=args.confirm, task=args.task, style=args.style,
+                   max_calls=args.max_calls)                               # stdout 은 MCP 메시지 전용
     return 0
 
 
@@ -594,9 +652,16 @@ def cmd_available(args) -> int:
     from .query import QueryError
     with OntologyClient.open(args.file, args.db_url, today=args.today) as client:
         try:
-            print(client.actions.available(args.type, args.pk, actor=_actor(args.actor)))
+            av = client.actions.available(args.type, args.pk, actor=_actor(args.actor))
+            if args.json:
+                _json_out(av.to_dict())
+            else:
+                print(av)
         except QueryError as e:
-            print(f"오류: {e}")
+            if args.json:
+                _json_out({"ok": False, "error": str(e)})
+            else:
+                print(f"오류: {e}")
             return 1
     return 0
 
@@ -610,6 +675,32 @@ def cmd_history(args) -> int:
     for r in rows:
         print(f"{str(r['created_at'])[:19]}  {r['from_state'] or '(생성)':8s} → {r['to_state']:8s} "
               f"{r['action']:26s} {r['actor_id']} ({r['actor_type']})")
+    return 0
+
+
+def cmd_claude(args) -> int:
+    """Claude Code 설정 만들기(init) · 편집 후 자동 검증 훅(hook)"""
+    from . import claude
+    if args.op == "hook":                                    # Claude Code 가 부른다: 표준 입력으로 JSON
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except json.JSONDecodeError:
+            return 0
+        out = claude.hook(args.file, payload)
+        if out:
+            print(json.dumps(out, ensure_ascii=False))
+        return 0
+    try:
+        changes = claude.init(args.file, root=args.root, confirm=args.confirm, style=args.style,
+                              command=args.command, force=args.force, dry_run=args.dry_run)
+    except (OntologyLoadError, ValueError) as e:
+        print(e)
+        return 1
+    for c in changes:
+        print(c)
+        if args.dry_run and c.status in ("created", "updated") and c.path.suffix == ".json":
+            print("  " + c.text.rstrip().replace("\n", "\n  "))
+    print("(dry-run: 아무것도 쓰지 않았습니다)" if args.dry_run else claude.guide(args.file, scopes=args.scope))
     return 0
 
 
@@ -634,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("file")
         sp.add_argument("--db", action="store_true", help=".env 의 접속 정보로 DB 대조")
         sp.add_argument("--db-url", help="DB 접속 URL 직접 지정")
+        sp.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
         sp.set_defaults(func=fn)
     sp = sub.add_parser("query", help="객체 조회·링크 탐색 (Object/Link Engine)")
     sp.add_argument("file")
@@ -650,6 +742,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--sql", action="store_true", help="실행하지 않고 SQL만 출력")
     sp.add_argument("-v", "--verbose", action="store_true", help="실행한 SQL 출력")
     sp.add_argument("--as", dest="as_", metavar="ACTOR", help="이 실행자의 권한으로 조회: 아이디,역할,유형")
+    sp.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
     sp.add_argument("--db-url")
     sp.set_defaults(func=cmd_query)
 
@@ -671,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--actor", help="decide: 승인하는 사람 id,역할,human")
     sp.add_argument("--reject", action="store_true")
     sp.add_argument("--comment")
+    sp.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
     sp.add_argument("--today")
     sp.add_argument("--db-url")
     sp.set_defaults(func=cmd_approvals)
@@ -733,6 +827,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="읽어 둔 값 (예: status=대출중). 그사이 바뀌었으면 실행하지 않음")
     sp.add_argument("--idempotency-key", help="멱등 키: 같은 키로 다시 실행하면 처음 결과를 돌려줌")
     sp.add_argument("--retries", type=int, default=0, help="일시적 실패 시 다시 시도할 횟수")
+    sp.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
     sp.add_argument("--today")
     sp.add_argument("--db-url")
     sp.set_defaults(func=cmd_run)
@@ -748,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("type")
     sp.add_argument("pk")
     sp.add_argument("--actor", required=True, help="아이디,역할,유형")
+    sp.add_argument("--json", action="store_true", help="결과를 JSON 으로 출력")
     sp.add_argument("--today")
     sp.add_argument("--db-url")
     sp.set_defaults(func=cmd_available)
@@ -807,7 +903,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--http", action="store_true", help="Streamable HTTP (요청마다 Bearer 토큰)")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8765)
-    sp.add_argument("--confirm", action="store_true", help="run_action 은 미리보기만, 실행은 사람이 agent confirm")
+    sp.add_argument("--confirm", nargs="?", const="manual", choices=["manual", "elicit"],
+                    help="run_action 은 미리보기만 하고 사람의 확인을 기다린다. manual(기본): minionto agent confirm 으로 "
+                         "확인 · elicit: MCP 입력 요청으로 그 자리의 사용자에게 묻는다")
+    sp.add_argument("--task", help="stdio 의 업무 ID. new 면 서버를 띄울 때마다 새 업무 (기본: 토큰 하나가 업무 하나, "
+                                   "환경 변수 MINIONTO_TASK 도 가능). HTTP 는 요청 헤더 X-Minionto-Task")
+    sp.add_argument("--style", choices=["generic", "per_action"], default="generic",
+                    help="도구 형식: generic(도구 6개) · per_action(Action 마다 도구 하나)")
+    sp.add_argument("--max-calls", type=int, help="업무 하나의 도구 호출 한도 (기본 30)")
     sp.add_argument("--today")
     sp.set_defaults(func=cmd_mcp)
 
@@ -837,6 +940,19 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--today")
     sp.add_argument("--db-url")
     sp.set_defaults(func=cmd_reason)
+
+    sp = sub.add_parser("claude", help="Claude Code 연동: 프로젝트에 MCP·권한·Skill·하위 에이전트 설정 만들기")
+    sp.add_argument("op", choices=["init", "hook"])
+    sp.add_argument("file")
+    sp.add_argument("--root", default=".", help="프로젝트 폴더 (기본: 현재 폴더)")
+    sp.add_argument("--confirm", nargs="?", const="manual", choices=["manual", "elicit"],
+                    help="실행 전에 사람의 확인을 받는다 (elicit: 대화 안에서 묻는다)")
+    sp.add_argument("--style", choices=["generic", "per_action"], default="generic")
+    sp.add_argument("--scope", default="objects:read,functions:call,actions:apply", help="안내에 넣을 토큰 범위")
+    sp.add_argument("--command", default="minionto", help="minionto 를 실행하는 명령 (예: 'uv run minionto')")
+    sp.add_argument("--force", action="store_true", help="내용이 다른 Skill·에이전트 파일도 덮어쓴다")
+    sp.add_argument("--dry-run", action="store_true", help="쓰지 않고 무엇이 바뀌는지만 본다")
+    sp.set_defaults(func=cmd_claude)
 
     sp = sub.add_parser("schema", help="에디터 자동완성용 JSON Schema 출력")
     sp.add_argument("-o", "--output")

@@ -20,9 +20,14 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from .actions import ActionCheck, ActionResult
@@ -50,7 +55,7 @@ NEXT = {
     "retry": "일시적 오류입니다. 같은 호출을 다시 하면 됩니다 (멱등 키로 중복 실행되지 않습니다).",
     "failed": "다시 시도해도 같은 결과입니다. 사용자에게 오류를 알리세요.",
     "confirmation_required": "사용자의 확인을 기다립니다. 미리보기(changes)를 사용자에게 보여 주고 멈추세요.",
-    "budget_exceeded": "도구 호출 한도를 넘었습니다. 지금까지의 결과로 답하세요.",
+    "budget_exceeded": "이 업무의 도구 호출 한도를 넘었습니다. 지금까지의 결과로 답하세요.",
     "ok": None,
 }
 # check_action 에서는 같은 상태라도 다음 행동이 다르다 — 아직 아무것도 하지 않았다
@@ -503,4 +508,86 @@ class SessionStore:
                 for r in rows for t, req in r["state"]["pending"].items()]
 
 
-__all__ = ["AgentSession", "SessionStore"]
+_TASK = re.compile(r"[\w.:@-]{1,64}")
+
+
+def task_key(base: str, task: str | None = None) -> str:
+    """세션 키. 업무 ID 가 있으면 <기준>:<업무 ID> — 같은 토큰으로 여러 업무를 따로 다룬다"""
+    if not task:
+        return base
+    if not _TASK.fullmatch(task):
+        raise ValueError("업무 ID 는 글자·숫자·._:@- 로 64자 이내입니다")
+    return f"{base}:{task}"
+
+
+class SessionRunner:
+    """도구 호출 하나 = 연결 하나. 세션을 DB 에서 불러와 도구를 실행하고 다시 저장한다
+
+        runner = SessionRunner("examples/library/ontology.yaml", confirm=True)
+        runner.call("task-0142", actor, "get_object", {"object_type": "Book", "id": "B002"})
+
+    MCP 서버와 LangGraph 어댑터가 함께 쓴다. 호출마다 연결을 새로 열므로 여러 스레드가 동시에 불러도 되고,
+    프로세스가 바뀌어도 같은 세션 키로 업무를 이어 간다. 같은 세션의 호출은 차례대로 처리한다.
+    client 를 주면(테스트·바깥 트랜잭션) 연결을 열지 않고 그 클라이언트 하나를 차례대로 쓴다.
+    """
+
+    def __init__(self, ontology: str | Path | None = None, *, url: str | None = None, today: Any = None,
+                 client: OntologyClient | None = None, **session_kw: Any):
+        if (ontology is None) == (client is None):
+            raise ValueError("정의 파일 경로와 client 중 하나만 주세요")
+        self.path, self.url, self.today = (Path(ontology) if ontology else None), url, today
+        self.shared = client
+        self.session_kw = session_kw                       # confirm · max_calls · max_rows
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+        self._shared_lock = threading.RLock()
+
+    @contextmanager
+    def client(self) -> Iterator[OntologyClient]:
+        if self.shared is not None:
+            with self._shared_lock:
+                yield self.shared
+            return
+        with OntologyClient.open(self.path, self.url, today=self.today) as c:
+            yield c
+
+    @contextmanager
+    def session(self, key: str, actor: dict, **kw: Any) -> Iterator[AgentSession]:
+        """세션을 불러와 내주고, 블록이 끝나면 저장한다"""
+        with self._guard:
+            lock = self._locks.setdefault(key, threading.RLock())
+        with lock, self.client() as c:
+            store = SessionStore(c)
+            s = store.open(key, actor, **{**self.session_kw, **kw})
+            try:
+                yield s
+            finally:
+                store.save(key, s)
+
+    def call(self, key: str, actor: dict, name: str, args: dict | str | None = None) -> dict:
+        try:
+            with self.session(key, actor) as s:
+                return s.call(name, args)
+        except (PolicyError, ValueError) as e:              # 남의 세션 · 에이전트가 아닌 실행자
+            return AgentSession._out("denied", [str(e)])
+
+    def confirm(self, key: str, actor: dict, token: str, approve: bool = True, by: dict | None = None) -> dict:
+        """사람의 확인 — 에이전트의 도구가 아니다. actor 는 세션의 에이전트, by 는 확인한 사람"""
+        with self.session(key, actor) as s:
+            return s.confirm(token, approve=approve, by=by)
+
+    def tools(self, actor: dict, style: str = "generic") -> list[dict]:
+        with self.client() as c:
+            return AgentSession(c, actor).tools(style)
+
+    def context_text(self, actor: dict) -> str:
+        with self.client() as c:
+            return AgentSession(c, actor).context_text()
+
+    def ontology_name(self) -> str:
+        with self.client() as c:
+            SessionStore(c)                                 # 세션 테이블 준비
+            return c.onto.ontology.name
+
+
+__all__ = ["AgentSession", "SessionRunner", "SessionStore", "task_key"]

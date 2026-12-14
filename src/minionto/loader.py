@@ -18,8 +18,13 @@ class OntologyLoadError(Exception):
 
 def load(path: str | Path) -> Ontology:
     path = Path(path)
-    with open(path, encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f)
+    except yaml.YAMLError as e:                              # YAML 문법 오류도 같은 형식으로 알린다
+        mark = getattr(e, "problem_mark", None)
+        where = f"{mark.line + 1}행 {mark.column + 1}열: " if mark else ""
+        raise OntologyLoadError(path, [f"{where}YAML 문법 오류 — {getattr(e, 'problem', None) or e}"]) from None
     try:
         return Ontology.model_validate(raw)
     except ValidationError as e:

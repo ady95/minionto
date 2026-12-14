@@ -17,11 +17,11 @@ LIBRARY = ROOT / "examples" / "library" / "ontology.yaml"
 
 # 모듈 → 필요한 선택 의존성 (없으면 그 모듈만 건너뛴다)
 MODULES = {
-    "actions": [], "agent": [], "audit": [], "cli": [], "codegen": [], "db": [], "describe": [],
+    "actions": [], "agent": [], "audit": [], "claude": [], "cli": [], "codegen": [], "db": [], "describe": [],
     "functions": [], "loader": [], "metamodel": [], "objects": [], "outbox": [], "policy": [],
     "query": [], "registry": [], "schema": [], "sqlbuild": [], "states": [], "subscriptions": [], "validator": [],
     "auth": ["jwt"], "api": ["fastapi", "jwt"], "sdk": ["httpx"], "llm": ["httpx"],
-    "mcp_server": ["mcp", "jwt"], "semantic": ["rdflib"], "reasoning": ["rdflib", "owlrl"],
+    "mcp_server": ["mcp", "jwt"], "langgraph": ["langgraph"], "semantic": ["rdflib"], "reasoning": ["rdflib", "owlrl"],
 }
 
 

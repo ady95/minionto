@@ -681,6 +681,16 @@ class ActionEngine:
                 FROM {self.db.table('approval_requests')} WHERE status = 'pending' ORDER BY created_at""",
             (self.client.now(),)).fetchall()
 
+    def approval(self, approval_id: str) -> dict | None:
+        """승인 요청 하나의 지금 상태 (status: pending · approved · rejected · expired)"""
+        try:
+            approval_id = str(uuid.UUID(str(approval_id)))
+        except ValueError:                                   # 승인 ID 형식이 아니다
+            return None
+        self.ensure_tables()
+        return self.db.execute(f"SELECT * FROM {self.db.table('approval_requests')} WHERE approval_id = %s",
+                               (approval_id,)).fetchone()
+
     def decide(self, approval_id: str, approver: dict, approve: bool = True,
                comment: str | None = None) -> ActionResult:
         """승인 요청 처리. 승인하면 '요청한 실행자'의 권한으로 Action 을 다시 검사·실행한다."""

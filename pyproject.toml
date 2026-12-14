@@ -39,9 +39,11 @@ sdk = ["httpx>=0.27"]
 llm = ["httpx>=0.27"]
 # MCP 서버 (minionto mcp): stdio · Streamable HTTP
 mcp = ["mcp>=2.3", "uvicorn>=0.30", "pyjwt>=2.8"]
+# LangGraph 에이전트·업무 그래프에 온톨로지 도구 연결 (minionto.langgraph). 모델 패키지는 직접 고른다
+langgraph = ["langgraph>=1.0", "langchain-core>=1.0"]
 # OWL 매핑·RDF 내보내기·OWL-RL 추론 (minionto mapping, minionto reason)
 semantic = ["rdflib>=7.1", "owlrl>=7.1"]
-all = ["minionto[postgres,api,sdk,llm,mcp,semantic]"]
+all = ["minionto[postgres,api,sdk,llm,mcp,semantic,langgraph]"]
 
 [project.scripts]
 minionto = "minionto.cli:main"
@@ -50,7 +52,7 @@ minionto = "minionto.cli:main"
 Repository = "https://github.com/ady95/minionto"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "langgraph-checkpoint-sqlite>=3.0"]
 
 [tool.hatch.version]
 path = "src/minionto/__init__.py"
