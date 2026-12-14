@@ -3,6 +3,7 @@
     pip install "minionto[langgraph]" langchain-anthropic      # 또는 langchain-openai
     export LIBRARY_DATABASE_URL=sqlite:///library.db
     export ANTHROPIC_API_KEY=...                               # 또는 OPENAI_API_KEY
+    export OPENAI_BASE_URL=... OPENAI_MODEL=...                # OpenAI 호환 서버를 쓸 때
     python examples/library/agent_chat.py
 
 에이전트는 AI비서 역할로 일한다. 무엇을 바꾸기 전에는 바뀔 내용을 보여 주고 물어본다(확인 모드).
@@ -50,7 +51,8 @@ def default_model():
         from langchain_anthropic import ChatAnthropic
         return ChatAnthropic(model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+    # Chat Completions 로 고정한다 — OPENAI_BASE_URL 로 붙인 호환 서버에서도 돈다
+    return ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), use_responses_api=False)
 
 
 if __name__ == "__main__":
