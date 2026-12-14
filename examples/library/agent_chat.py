@@ -1,8 +1,8 @@
 """에이전트 예제 — 터미널에서 도서관 업무를 시킨다 (LangGraph)
 
-    pip install "minionto[langgraph]" langchain-anthropic      # 또는 langchain-openai
+    pip install "minionto[langgraph]" langchain-openai         # 또는 langchain-anthropic
     export LIBRARY_DATABASE_URL=sqlite:///library.db
-    export ANTHROPIC_API_KEY=...                               # 또는 OPENAI_API_KEY
+    export OPENAI_API_KEY=...                                  # 또는 ANTHROPIC_API_KEY
     export OPENAI_BASE_URL=... OPENAI_MODEL=...                # OpenAI 호환 서버를 쓸 때
     python examples/library/agent_chat.py
 
@@ -52,7 +52,7 @@ def default_model():
         return ChatAnthropic(model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5"))
     from langchain_openai import ChatOpenAI
     # Chat Completions 로 고정한다 — OPENAI_BASE_URL 로 붙인 호환 서버에서도 돈다
-    return ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"), use_responses_api=False)
+    return ChatOpenAI(model=os.getenv("OPENAI_MODEL", "gpt-6.1-terra"), use_responses_api=False)
 
 
 if __name__ == "__main__":

@@ -198,16 +198,16 @@ SQLite 를 쓸 때 더 알아 둘 것:
 ### LangGraph
 
 ```bash
-pip install "minionto[langgraph] @ git+https://github.com/ady95/minionto" langchain-anthropic   # 모델 패키지는 직접 고릅니다
+pip install "minionto[langgraph] @ git+https://github.com/ady95/minionto" langchain-openai   # 모델 패키지는 직접 고릅니다
 ```
 
 ```python
-from langchain_anthropic import ChatAnthropic
+from langchain_openai import ChatOpenAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from minionto.langgraph import build_agent, pending
 
-agent = build_agent("examples/library/ontology.yaml", ChatAnthropic(model="claude-sonnet-5-5"),
+agent = build_agent("examples/library/ontology.yaml", ChatOpenAI(model="gpt-6.1-terra"),   # OPENAI_API_KEY 를 읽는다
                     actor={"id": "agent-01", "role": "AI비서", "type": "agent"},
                     checkpointer=InMemorySaver(), confirm=True)
 cfg = {"configurable": {"thread_id": "task-0142"}}          # thread_id = 업무 ID
@@ -218,6 +218,7 @@ for ask in pending(out):                                    # 확인 모드: 바
 out = agent.invoke(Command(resume={"approve": True, "by": {"id": "U001", "role": "사서", "type": "human"}}), cfg)
 ```
 
+- 모델은 도구 호출을 지원하는 LangChain 채팅 모델이면 됩니다(`langchain-anthropic` 의 `ChatAnthropic` 등). OpenAI 호환 서버에 붙일 때는 `OPENAI_BASE_URL` 을 설정하고, 서버가 Responses API 를 받지 않으면 `ChatOpenAI(..., use_responses_api=False)` 로 만듭니다.
 - 직접 만든 그래프에는 `tools_for(...)`(LangChain 도구 목록)나 `OntologyTools`(노드에서 도구를 직접 호출)를 씁니다. [examples/library/loan_requests.py](examples/library/loan_requests.py)는 LLM 없이 대출 신청을 처리하고 승인을 기다리는 업무 그래프이고, [examples/library/agent_chat.py](examples/library/agent_chat.py)는 터미널에서 대화하는 에이전트입니다.
 - 대화 기록은 LangGraph 체크포인터에, 읽은 상태·멱등 키·확인 대기는 엔진 DB 에 둡니다. 둘 다 `thread_id` 로 이어지므로 프로세스가 바뀌어도 같은 업무를 이어 갑니다.
 - SQLite 를 쓸 때 체크포인터는 업무 DB 와 **다른 파일**에 두세요. 쓰기가 한 번에 하나라 서로 기다리게 됩니다.
